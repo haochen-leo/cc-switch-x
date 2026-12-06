@@ -1629,10 +1629,11 @@ fn codex_catalog_model_entry(
     // to DeepSeek/GPT-5.6's current bucket avoids avoidable compaction while
     // switching among routed third-party models.
     entry_obj.insert("comp_hash".to_string(), json!("3000"));
-    // Other client-compatibility fields (`tool_mode`, `multi_agent_version`,
-    // etc.) are template-owned. Generic third-party catalogs are built from
-    // `codex_third_party_template.json`, not from OpenAI's dynamic cache, so
-    // they should not be hard-coded here.
+    // Other client-compatibility fields (`multi_agent_version`, etc.) are
+    // template-owned. Generic third-party catalogs are built from
+    // `codex_third_party_template.json`, not from OpenAI's dynamic cache.
+    // An explicit per-row `toolMode` is applied by the catalog builder so
+    // routed GPT aliases can keep the upstream model's exec surface.
 
     // Image support is a model capability, not a tool-profile capability.
     // Trust hidden preset metadata first, then the confirmed text-only registry;
@@ -2480,6 +2481,41 @@ fn codex_model_catalog_from_settings(
     // 官方 catalog（目前 DeepSeek）已经在上面的分支提前返回。
     let template = load_codex_third_party_template_for_catalog()?;
     let mut catalog = codex_model_catalog_from_specs(&specs, &template, default_context_window);
+    // Explicit per-row tool mode wins over the shared third-party template.
+    // Aggregate GPT aliases use this to stay on the upstream model's exec
+    // surface while keeping the third-party route and wire compatibility.
+    let mut tool_mode_overrides = std::collections::HashMap::new();
+    if let Some(rows) = settings
+        .pointer("/modelCatalog/models")
+        .and_then(Value::as_array)
+    {
+        for row in rows {
+            if let (Some(model), Some(tool_mode)) = (
+                row.get("model").and_then(Value::as_str),
+                row.get("toolMode")
+                    .or_else(|| row.get("tool_mode"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|mode| !mode.is_empty()),
+            ) {
+                tool_mode_overrides.insert(model.to_string(), tool_mode.to_string());
+            }
+        }
+    }
+    if !tool_mode_overrides.is_empty() {
+        for (entry, spec) in catalog["models"]
+            .as_array_mut()
+            .expect("generated catalog contains a models array")
+            .iter_mut()
+            .zip(&specs)
+        {
+            if spec.official_catalog_entry.is_none() {
+                if let Some(tool_mode) = tool_mode_overrides.get(&spec.model) {
+                    entry["tool_mode"] = json!(tool_mode);
+                }
+            }
+        }
+    }
     // Third-party parent models use classic tools for cross-provider tasks.
     // Keep official descriptors verbatim, including their own agent version.
     if profile == CodexCatalogToolProfile::RoutedAggregate
@@ -8022,6 +8058,34 @@ base_url = "https://production.api/v1"
             .filter_map(|v| v.as_str())
             .collect();
         assert_eq!(modalities, vec!["text"]);
+    }
+
+    #[test]
+    fn routed_gpt_alias_tool_mode_override_keeps_third_party_wire_fields() {
+        let settings = json!({
+            "modelCatalog": {
+                "models": [
+                    {
+                        "model": "gpt-5.6-sol/token-free",
+                        "displayName": "gpt-5.6-sol / token-free",
+                        "toolMode": "code_mode_only"
+                    }
+                ]
+            }
+        });
+
+        let catalog = codex_model_catalog_from_settings(
+            &settings,
+            "",
+            CodexCatalogToolProfile::RoutedAggregate,
+        )
+        .expect("catalog generation should not error")
+        .expect("non-empty modelCatalog must yield a catalog");
+
+        let entry = &catalog["models"][0];
+        assert_eq!(entry["slug"], "gpt-5.6-sol/token-free");
+        assert_eq!(entry["tool_mode"], "code_mode_only");
+        assert_eq!(entry["use_responses_lite"], false);
     }
 
     #[test]

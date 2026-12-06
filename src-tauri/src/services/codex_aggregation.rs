@@ -762,6 +762,7 @@ pub async fn build_codex_aggregate_provider(
     let mut source_provider_ids = HashSet::new();
     let mut warnings = Vec::new();
     let mut official_catalog_hash = None;
+    let mut official_tool_modes = HashMap::new();
     let model_excludes = read_model_excludes(db)?;
 
     if selected_provider_ids.contains(CODEX_OFFICIAL_PROVIDER_ID) {
@@ -780,6 +781,12 @@ pub async fn build_codex_aggregate_provider(
                         continue;
                     }
                     let (catalog_model, entry) = namespace_catalog_entry(&official, &model, entry);
+                    if let Some(tool_mode) = entry
+                        .pointer("/officialCatalogEntry/tool_mode")
+                        .and_then(Value::as_str)
+                    {
+                        official_tool_modes.insert(model.clone(), tool_mode.to_string());
+                    }
                     if seen_catalog_models.insert(catalog_model.clone()) {
                         routes.insert(catalog_model, aggregate_route(&official.id, model.as_str()));
                         merged_models.push(entry);
@@ -818,7 +825,7 @@ pub async fn build_codex_aggregate_provider(
         }
         let mut accepted = 0usize;
         for entry in loaded_provider.models {
-            let Some((model, entry)) =
+            let Some((model, mut entry)) =
                 normalize_catalog_entry(entry, loaded_provider.default_context_window)
             else {
                 continue;
@@ -826,6 +833,7 @@ pub async fn build_codex_aggregate_provider(
             if is_model_excluded(&model_excludes, &loaded_provider.provider.id, &model) {
                 continue;
             }
+            inherit_official_tool_mode(&mut entry, &model, &official_tool_modes);
             let (catalog_model, entry) =
                 namespace_catalog_entry(&loaded_provider.provider, &model, entry);
             if !seen_catalog_models.insert(catalog_model.clone()) {
@@ -1230,6 +1238,21 @@ fn namespace_catalog_entry(
     };
     object.insert("displayName".to_string(), json!(display_name));
     (catalog_model, Value::Object(object))
+}
+
+/// GPT aliases routed through a third-party provider keep the official model's
+/// tool mode. The route itself still points at the third-party provider.
+fn inherit_official_tool_mode(
+    entry: &mut Value,
+    upstream_model: &str,
+    official_tool_modes: &HashMap<String, String>,
+) {
+    if entry.get("toolMode").is_some() || entry.get("tool_mode").is_some() {
+        return;
+    }
+    if let Some(tool_mode) = official_tool_modes.get(upstream_model) {
+        entry["toolMode"] = json!(tool_mode);
+    }
 }
 
 fn aggregate_route(provider_id: &str, upstream_model: &str) -> Value {
@@ -1980,6 +2003,64 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn aggregate_gpt_alias_keeps_official_tool_mode() {
+        let _home = CatalogTestHome::new();
+        seed_official_catalog(vec![json!({
+            "slug": "gpt-5.6-sol",
+            "display_name": "GPT-5.6-Sol",
+            "tool_mode": "code_mode_only",
+            "shell_type": "shell_command",
+            "base_instructions": "official instructions",
+            "supported_reasoning_levels": [{ "effort": "low" }]
+        })]);
+
+        let db = Database::memory().expect("in-memory database");
+        let official = Provider::with_id(
+            CODEX_OFFICIAL_PROVIDER_ID.to_string(),
+            "OpenAI Official".to_string(),
+            json!({ "auth": {}, "config": "" }),
+            None,
+        );
+        let token_free = Provider::with_id(
+            "token-free".to_string(),
+            "token-free".to_string(),
+            json!({
+                "auth": { "OPENAI_API_KEY": "fixture" },
+                "config": "",
+                "modelCatalog": {
+                    "models": [{ "model": "gpt-5.6-sol", "displayName": "gpt-5.6-sol" }]
+                }
+            }),
+            None,
+        );
+        db.save_provider(AppType::Codex.as_str(), &official)
+            .expect("save official");
+        db.save_provider(AppType::Codex.as_str(), &token_free)
+            .expect("save token-free");
+
+        let build = build_codex_aggregate_provider(&db)
+            .await
+            .expect("build aggregate");
+        let models = build
+            .provider
+            .settings_config
+            .pointer("/modelCatalog/models")
+            .and_then(Value::as_array)
+            .expect("model catalog");
+        let alias = models
+            .iter()
+            .find(|model| model["model"] == "gpt-5.6-sol/token-free")
+            .expect("token-free alias");
+        assert_eq!(alias["toolMode"], "code_mode_only");
+        assert_eq!(
+            build.provider.settings_config["codexAggregateRoutes"]["gpt-5.6-sol/token-free"]
+                ["providerId"],
+            "token-free"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn aggregate_build_reuses_official_cache_after_client_upgrade() {
         let _home = CatalogTestHome::new();
         let official_models = vec![json!({"slug": "gpt-6.1-sol"})];
@@ -2081,6 +2162,26 @@ mod tests {
             ),
             Ok(_) => panic!("官方源为空时必须拒绝重建"),
         }
+    }
+
+    #[test]
+    fn gpt_alias_inherits_official_tool_mode_but_keeps_explicit_override() {
+        let mut official_tool_modes = HashMap::new();
+        official_tool_modes.insert("gpt-5.6-sol".to_string(), "code_mode_only".to_string());
+
+        let mut alias = json!({
+            "model": "gpt-5.6-sol",
+            "displayName": "GPT-5.6-Sol"
+        });
+        inherit_official_tool_mode(&mut alias, "gpt-5.6-sol", &official_tool_modes);
+        assert_eq!(alias["toolMode"], "code_mode_only");
+
+        let mut explicit = json!({
+            "model": "gpt-5.6-sol",
+            "toolMode": "code_mode"
+        });
+        inherit_official_tool_mode(&mut explicit, "gpt-5.6-sol", &official_tool_modes);
+        assert_eq!(explicit["toolMode"], "code_mode");
     }
 
     #[test]
