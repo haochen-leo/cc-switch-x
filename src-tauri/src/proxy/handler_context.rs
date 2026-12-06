@@ -395,25 +395,25 @@ const CODEX_LOCAL_COMPACTION_PROMPT_MARKERS: &[&str] =
 /// 判断 Codex `/responses` 请求是否为本地压缩请求。
 ///
 /// 本地压缩与正式对话共用 `/responses` 端点，只能通过请求体中注入的压缩指令识别。
-fn is_codex_local_compaction_request(body: &serde_json::Value) -> bool {
+/// 只检查最后一条 user message 的起始前缀，避免历史对话提及压缩提示词时误判后续普通回合。
+pub(crate) fn is_codex_local_compaction_request(body: &serde_json::Value) -> bool {
     let Some(items) = body.get("input").and_then(|v| v.as_array()) else {
         return false;
     };
-    items.iter().any(|item| {
-        let is_user_message = item.get("type").and_then(|t| t.as_str()) == Some("message")
-            && item.get("role").and_then(|r| r.as_str()) == Some("user");
-        if !is_user_message {
-            return false;
-        }
-        match item.get("content") {
-            Some(serde_json::Value::String(text)) => contains_compaction_marker(text),
-            Some(serde_json::Value::Array(parts)) => parts
-                .iter()
-                .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
-                .any(contains_compaction_marker),
-            _ => false,
-        }
-    })
+    let Some(last_user_message) = items.iter().rev().find(|item| {
+        item.get("type").and_then(|t| t.as_str()) == Some("message")
+            && item.get("role").and_then(|r| r.as_str()) == Some("user")
+    }) else {
+        return false;
+    };
+    match last_user_message.get("content") {
+        Some(serde_json::Value::String(text)) => starts_with_compaction_marker(text),
+        Some(serde_json::Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
+            .any(starts_with_compaction_marker),
+        _ => false,
+    }
 }
 
 /// 整理第三方上游的 Codex 本地压缩工具字段。
@@ -471,10 +471,11 @@ pub(crate) fn prepare_codex_local_compaction_request(body: &mut serde_json::Valu
     changed
 }
 
-fn contains_compaction_marker(text: &str) -> bool {
+fn starts_with_compaction_marker(text: &str) -> bool {
+    let trimmed = text.trim_start();
     CODEX_LOCAL_COMPACTION_PROMPT_MARKERS
         .iter()
-        .any(|marker| text.contains(marker))
+        .any(|marker| trimmed.starts_with(marker))
 }
 
 #[cfg(test)]
@@ -543,6 +544,34 @@ mod tests {
         assert!(!is_codex_local_compaction_request(
             &serde_json::json!({"model": "kimi-k3/dashscope-chat"})
         ));
+    }
+
+    #[test]
+    fn ignores_earlier_user_message_mentioning_compaction_marker() {
+        let body = serde_json::json!({
+            "model": "qwen4-max/dashscope-chat",
+            "input": [
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "帮我查为什么报错里出现了 You are performing a CONTEXT CHECKPOINT COMPACTION"}
+                ]},
+                {"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "好的"}
+                ]},
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "继续"}
+                ]}
+            ]
+        });
+        assert!(!is_codex_local_compaction_request(&body));
+
+        let mid_text = serde_json::json!({
+            "input": [
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "源码里的 You are performing a CONTEXT CHECKPOINT COMPACTION 是什么意思"}
+                ]}
+            ]
+        });
+        assert!(!is_codex_local_compaction_request(&mid_text));
     }
 
     #[test]
