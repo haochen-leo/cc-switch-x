@@ -157,6 +157,11 @@ pub(crate) fn build_provider_from_request(
                 "Add MCode providers from the MCode page".into(),
             ))
         }
+        AppType::Agy => {
+            return Err(AppError::InvalidInput(
+                "请从 Antigravity 页面添加供应商".into(),
+            ));
+        }
         AppType::Pi => {
             return Err(AppError::InvalidInput(
                 "Pi providers must be added from the Pi provider page".to_string(),

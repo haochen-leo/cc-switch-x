@@ -150,6 +150,11 @@ pub fn sync_all_unlocked(db: &Database) -> SessionSyncResult {
         "MCode",
         crate::services::session_usage_mcode::sync_mcode_usage(db),
     );
+    merge_sync_step(
+        &mut result,
+        "Antigravity",
+        crate::services::session_usage_agy::sync_agy_usage(db),
+    );
     notify_sync_result(&result);
     result
 }

@@ -305,6 +305,7 @@ export interface VisibleApps {
   hermes: boolean;
   pi: boolean;
   mcode: boolean;
+  agy: boolean;
 }
 
 // WebDAV 同步状态

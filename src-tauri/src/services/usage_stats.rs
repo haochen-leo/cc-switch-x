@@ -222,6 +222,7 @@ fn provider_name_coalesce(log_alias: &str, provider_alias: &str) -> String {
          WHEN '_gemini_session' THEN 'Gemini (Session)' \
          WHEN '_opencode_session' THEN 'OpenCode (Session)' \
          WHEN '_grok_session' THEN 'Grok Build (Session)' \
+         WHEN '_agy_session' THEN 'Antigravity (Session)' \
          WHEN '_mcode_session' THEN 'MiniMax Code (Session)' \
          WHEN '_pi_session' THEN 'Pi (Session)' \
          ELSE {log_alias}.provider_id END)"
@@ -2107,7 +2108,13 @@ pub(crate) fn find_model_pricing_row(
     }
 
     for candidate in &candidates {
-        if should_try_pricing_prefix_match(candidate) {
+        // Antigravity 的 tiered/worker 别名仅回退到基础模型的精确价，避免误用 Flash Lite 等兄弟型号。
+        let agy_exact_only = agy_pricing_base(candidate).is_some()
+            || candidates
+                .iter()
+                .filter_map(|id| agy_pricing_base(id))
+                .any(|base| base == *candidate);
+        if !agy_exact_only && should_try_pricing_prefix_match(candidate) {
             if let Some(row) = query_model_pricing_prefix(conn, candidate)? {
                 return Ok(Some(row));
             }
@@ -2224,12 +2231,41 @@ fn model_pricing_candidates(model_id: &str) -> Vec<String> {
         if let Some(stripped) = strip_reasoning_effort_suffix(&candidate) {
             queue.push(stripped);
         }
+        if let Some(base) = agy_pricing_base(&candidate) {
+            queue.push(base);
+        }
+        // Claude 的 Thinking 是同一模型的思考模式；Kimi 等独立 thinking 型号不适用。
+        if candidate.starts_with("claude-")
+            && strip_claude_desktop_non_anthropic_prefix(&candidate).is_none()
+        {
+            if let Some(base) = candidate.strip_suffix("-thinking") {
+                queue.push(base.to_string());
+            }
+        }
         if candidate.starts_with("claude-") && candidate.contains('.') {
             queue.push(candidate.replace('.', "-"));
         }
     }
 
     candidates
+}
+
+// 与官方 Antigravity 定价别名一致；保留原始模型 ID 和用户设置的精确价。
+fn agy_pricing_base(model: &str) -> Option<String> {
+    if matches!(
+        model,
+        "gemini-4-hydrogen-tiered" | "gemini-4-hydrogen-orchestrator" | "gemini-flash-worker-agy"
+    ) {
+        return Some("gemini-4-hydrogen".into());
+    }
+    let version = model
+        .strip_prefix("gemini-")?
+        .strip_suffix("-flash-tiered")?;
+    (!version.is_empty()
+        && version
+            .split('.')
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())))
+    .then(|| format!("gemini-{version}-flash"))
 }
 
 fn clean_model_id_for_pricing(model_id: &str) -> String {
@@ -2415,6 +2451,43 @@ fn should_try_pricing_prefix_match(model_id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_pricing_aliases_never_fall_back_to_sibling_models() {
+        let db = crate::database::Database::memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM model_pricing WHERE model_id LIKE 'gemini-3.8-flash%'",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO model_pricing VALUES ('gemini-3.8-flash-lite','Sibling','999','999','999','0')", []).unwrap();
+        assert!(
+            find_model_pricing_row(&conn, "gemini-3.8-flash-tiered-high")
+                .unwrap()
+                .is_none()
+        );
+        conn.execute(
+            "INSERT INTO model_pricing VALUES ('gemini-3.8-flash','Base','1','2','0.1','0')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            find_model_pricing_row(&conn, "gemini-3.8-flash-tiered-high")
+                .unwrap()
+                .unwrap()
+                .0,
+            "1"
+        );
+        conn.execute("INSERT INTO model_pricing VALUES ('gemini-3.8-flash-tiered-high','Custom','7','8','0.7','0')", []).unwrap();
+        assert_eq!(
+            find_model_pricing_row(&conn, "gemini-3.8-flash-tiered-high")
+                .unwrap()
+                .unwrap()
+                .0,
+            "7"
+        );
+    }
 
     fn local_ts(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> i64 {
         match Local.with_ymd_and_hms(year, month, day, hour, minute, second) {

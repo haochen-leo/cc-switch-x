@@ -534,6 +534,7 @@ fn settings_contain_common_config(app_type: &AppType, settings: &Value, snippet:
         | AppType::Hermes
         | AppType::Pi
         | AppType::Mcode
+        | AppType::Agy
         | AppType::ClaudeDesktop => false,
     }
 }
@@ -620,6 +621,7 @@ pub(crate) fn remove_common_config_from_settings(
         | AppType::Hermes
         | AppType::Pi
         | AppType::Mcode
+        | AppType::Agy
         | AppType::ClaudeDesktop => Ok(settings.clone()),
     }
 }
@@ -681,6 +683,7 @@ fn apply_common_config_to_settings(
         | AppType::Hermes
         | AppType::Pi
         | AppType::Mcode
+        | AppType::Agy
         | AppType::ClaudeDesktop => Ok(settings.clone()),
     }
 }
@@ -1442,6 +1445,7 @@ pub(crate) fn write_live_snapshot(app_type: &AppType, provider: &Provider) -> Re
                 crate::codex_config::record_codex_managed_oauth_live_auth(auth, &account_id)?;
             }
         }
+        AppType::Agy => crate::agy_config::write_live(provider)?,
         AppType::Gemini => {
             // Delegate to write_gemini_live which handles env file writing correctly
             write_gemini_live(provider)?;
@@ -1832,6 +1836,7 @@ pub fn sync_current_to_live(state: &AppState) -> Result<(), AppError> {
 /// Read current live settings for an app type
 pub fn read_live_settings(app_type: AppType) -> Result<Value, AppError> {
     match app_type {
+        AppType::Agy => crate::agy_config::read_live_settings(),
         AppType::Codex => {
             let mut result = crate::codex_config::read_codex_live_settings()?;
             // `modelCatalog` is a cc-switch private field that lives only in
@@ -1984,6 +1989,15 @@ pub fn import_default_config(state: &AppState, app_type: AppType) -> Result<bool
     }
 
     let settings_config = match app_type {
+        AppType::Agy => {
+            let settings = crate::agy_config::read_live_settings()?;
+            if settings.get("gateway").is_none() {
+                return Err(AppError::InvalidInput(
+                    "Antigravity 当前为官方登录，无第三方配置可导入".into(),
+                ));
+            }
+            settings
+        }
         AppType::Codex => crate::codex_config::read_codex_live_settings()?,
         AppType::GrokBuild => {
             let mut settings = crate::grok_config::read_grok_live_settings()?;
@@ -2132,7 +2146,8 @@ pub fn should_import_default_config_on_startup(
     state: &AppState,
     app_type: &AppType,
 ) -> Result<bool, AppError> {
-    if app_type.is_additive_mode() {
+    // Antigravity 首次列卡时一起导入网关和官方卡，避免启动时只创建 default。
+    if app_type.is_additive_mode() || *app_type == AppType::Agy {
         return Ok(false);
     }
 

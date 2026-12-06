@@ -2,6 +2,13 @@
 import { IconMetadata } from "@/types/icon";
 
 export const iconMetadata: Record<string, IconMetadata> = {
+  antigravity: {
+    name: "antigravity",
+    displayName: "Antigravity",
+    category: "ai-provider",
+    defaultColor: "#4285F4",
+    keywords: ["google", "agy", "antigravity"],
+  },
   "9527code": {
     name: "9527code",
     displayName: "9527CODE",

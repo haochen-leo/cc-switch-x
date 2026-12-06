@@ -341,6 +341,10 @@ export function useProviderActions(
           if (activeApp === "codex") {
             messageKey = "notifications.codexRestartRequired";
             defaultMessage = "切换成功，请重启客户端以生效";
+          } else if (activeApp === "agy") {
+            messageKey = "notifications.agyRestart";
+            defaultMessage =
+              "配置已切换，请完全退出并重新打开 Antigravity，使新配置生效";
           } else if (activeApp === "grokbuild") {
             messageKey = "notifications.grokBuildRestartRequired";
             defaultMessage = "切换成功，请重启 Grok Build 以生效";

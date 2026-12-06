@@ -3223,6 +3223,26 @@ fn isolate_child_process_group(cmd: &mut std::process::Command) {
     }
 }
 
+/// Share the existing bounded process-tree runner with native subscription queries.
+pub(crate) fn run_background_command_with_timeout(
+    mut command: std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    use std::process::Stdio;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    isolate_child_process_group(&mut command);
+    let child = command.spawn().map_err(|error| error.to_string())?;
+    wait_child_output(child, CommandDeadline::from_timeout(Some(timeout)))
+}
+
 fn wait_child_output(
     mut child: std::process::Child,
     deadline: Option<CommandDeadline>,

@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { createInstance } from "i18next";
 import { I18nextProvider, initReactI18next } from "react-i18next";
 import {
@@ -68,6 +68,34 @@ function renderQuota(tiers: QuotaTier[], inline = true) {
     </I18nextProvider>,
   );
 }
+
+it("explains a missing Antigravity CLI and lets the user retry after installing it", () => {
+  const refetch = vi.fn();
+  const quota: SubscriptionQuota = {
+    tool: "agy",
+    credentialStatus: "not_found",
+    credentialMessage: null,
+    success: false,
+    tiers: [],
+    extraUsage: null,
+    error: "未找到 Antigravity CLI（agy）",
+    queriedAt: null,
+  };
+  render(
+    <I18nextProvider i18n={i18n}>
+      <SubscriptionQuotaView
+        quota={quota}
+        loading={false}
+        refetch={refetch}
+        appIdForExpiredHint="agy"
+        inline
+      />
+    </I18nextProvider>,
+  );
+  expect(screen.getByText("未找到 Antigravity CLI（agy）")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+  expect(refetch).toHaveBeenCalledOnce();
+});
 
 describe("Claude Fable subscription quota", () => {
   it.each([true, false])(

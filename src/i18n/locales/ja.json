@@ -251,6 +251,7 @@
     "providerDeleted": "プロバイダーを削除しました",
     "switchSuccess": "切り替え成功！",
     "codexRestartRequired": "切り替えました。反映するにはクライアントを再起動してください",
+    "agyRestart": "設定を切り替えました。反映するには Antigravity を完全に終了してから再起動してください",
     "codexHistorySplit": {
       "hint": "{{previous}}で作成した {{count}} 件のセッションは閲覧のみになりました",
       "officialBucket": "公式サブスクリプション",
@@ -965,7 +966,8 @@
     "openclaw": "OpenClaw",
     "hermes": "Hermes",
     "pi": "Pi",
-    "mcode": "MiniMax Code"
+    "mcode": "MiniMax Code",
+    "agy": "Antigravity"
   },
   "pi": {
     "empty": {
@@ -3348,6 +3350,32 @@
     "expired": "セッション期限切れ",
     "expiredHint": "{{tool}}コマンドを実行してログインを更新してください",
     "queryFailed": "クエリに失敗しました",
-    "refresh": "更新"
+    "refresh": "更新",
+    "agyGeminiFiveHour": "Gemini · 5 hours",
+    "agyGeminiWeekly": "Gemini · Weekly",
+    "agyArgonWeekly": "Gemini Argon · Weekly",
+    "agyThirdPartyFiveHour": "Claude / GPT · 5 hours",
+    "agyThirdPartyWeekly": "Claude / GPT · Weekly"
+  },
+  "agy": {
+    "authMode": "Connection",
+    "thirdParty": "Third-party API gateway",
+    "googleLogin": "Google sign-in",
+    "officialHint": "Use the Google account currently signed in to Antigravity. Restart Antigravity after switching.",
+    "gatewayHint": "Use Antigravity's native gateway. A trailing /v1 or /v1beta is removed because Antigravity appends it. Restart the desktop app after switching.",
+    "protocol": "API protocol",
+    "endpoint": "Endpoint",
+    "models": "Models",
+    "modelId": "Model ID",
+    "displayName": "Display name (optional)",
+    "context": "Context window (tokens)",
+    "output": "Output limit (tokens, optional)",
+    "images": "Image support (Gemini native protocol only)",
+    "addModel": "Add model",
+    "defaultModel": "Default model",
+    "modelHint": "Leave empty for Antigravity to discover models. Models outside the Gemini / Claude / GPT families require a context window. Use limits from your provider's documentation.",
+    "modelValidation": "Model IDs must be unique and non-empty. Other model families require a context window, at least twice the output limit.",
+    "advancedJson": "Advanced JSON configuration",
+    "invalidJson": "Invalid JSON or field types"
   }
 }

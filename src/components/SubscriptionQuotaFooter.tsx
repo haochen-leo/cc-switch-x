@@ -23,6 +23,11 @@ interface SubscriptionQuotaViewProps {
 
 /** 已知 tier 名称的显示映射（官方订阅 + Token Plan 共用） */
 export const TIER_I18N_KEYS: Record<string, string> = {
+  agy_gemini_five_hour: "subscription.agyGeminiFiveHour",
+  agy_gemini_weekly: "subscription.agyGeminiWeekly",
+  agy_gemini_argon_weekly: "subscription.agyArgonWeekly",
+  agy_third_party_five_hour: "subscription.agyThirdPartyFiveHour",
+  agy_third_party_weekly: "subscription.agyThirdPartyWeekly",
   five_hour: "subscription.fiveHour",
   seven_day: "subscription.sevenDay",
   seven_day_fable: "subscription.sevenDayFable",
@@ -122,6 +127,21 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
   }, [quota?.queriedAt]);
 
   // 无凭据 → 不显示
+  if (quota?.tool === "agy" && quota.credentialStatus === "not_found") {
+    return (
+      <div className="flex items-center gap-2 text-xs text-muted-foreground py-2">
+        <span>{quota.error || quota.credentialMessage}</span>
+        <button
+          type="button"
+          onClick={() => refetch()}
+          disabled={loading}
+          title={t("subscription.refresh")}
+        >
+          <RefreshCw size={12} className={loading ? "animate-spin" : ""} />
+        </button>
+      </div>
+    );
+  }
   if (!quota || quota.credentialStatus === "not_found") return null;
 
   // 凭据解析错误 → 不显示（静默）

@@ -1308,6 +1308,7 @@ async fn query_gemini_quota(access_token: &str) -> Result<SubscriptionQuota, Str
 /// 否则一次网络抖动会被误报成确定性的凭据过期。
 pub async fn get_subscription_quota(tool: &str) -> Result<SubscriptionQuota, String> {
     match tool {
+        "agy" => crate::services::subscription_agy::get_agy_subscription_quota().await,
         "claude" => {
             let (token, status, message) = read_claude_credentials();
 

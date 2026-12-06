@@ -234,7 +234,14 @@ function App() {
 
   // Fallback from sessions view when switching to an app without session support
   useEffect(() => {
-    if (currentView === "mcp" && sharedFeatureApp === "pi") {
+    if (currentView === "mcp" && ["pi", "agy"].includes(sharedFeatureApp)) {
+      setCurrentView("providers");
+      return;
+    }
+    if (
+      sharedFeatureApp === "agy" &&
+      ["prompts", "skills"].includes(currentView)
+    ) {
       setCurrentView("providers");
       return;
     }
@@ -332,7 +339,7 @@ function App() {
       currentView === "openclawAgents");
   const { data: openclawHealthWarnings = [] } =
     useOpenClawHealth(isOpenClawView);
-  const hasSkillsSupport = sharedFeatureApp !== "openclaw";
+  const hasSkillsSupport = !["openclaw", "agy"].includes(sharedFeatureApp);
   const hasSessionSupport =
     sharedFeatureApp === "claude" ||
     sharedFeatureApp === "codex" ||
@@ -343,7 +350,7 @@ function App() {
     sharedFeatureApp === "hermes" ||
     sharedFeatureApp === "pi" ||
     sharedFeatureApp === "mcode";
-  const hasMcpSupport = sharedFeatureApp !== "pi";
+  const hasMcpSupport = !["pi", "agy"].includes(sharedFeatureApp);
 
   const {
     addProvider,
@@ -1759,6 +1766,7 @@ function App() {
                                 variant="ghost"
                                 size="sm"
                                 onClick={() => setCurrentView("prompts")}
+                                hidden={sharedFeatureApp === "agy"}
                                 className="text-muted-foreground hover:text-foreground hover:bg-black/5 dark:hover:bg-white/5 w-8 px-2"
                                 title={t("prompts.manage")}
                               >

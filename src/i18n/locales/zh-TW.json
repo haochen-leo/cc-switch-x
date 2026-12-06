@@ -251,6 +251,7 @@
     "providerDeleted": "供應商刪除成功",
     "switchSuccess": "切換成功！",
     "codexRestartRequired": "切換成功，請重新啟動客戶端以套用",
+    "agyRestart": "設定已切換，請完全退出並重新開啟 Antigravity，以套用新設定",
     "codexHistorySplit": {
       "hint": "之前在{{previous}}下的 {{count}} 個會話現在只能檢視",
       "officialBucket": "官方訂閱",
@@ -964,7 +965,8 @@
     "openclaw": "OpenClaw",
     "hermes": "Hermes",
     "pi": "Pi",
-    "mcode": "MiniMax Code"
+    "mcode": "MiniMax Code",
+    "agy": "Antigravity"
   },
   "pi": {
     "empty": {
@@ -3365,6 +3367,32 @@
     "expired": "工作階段已過期",
     "expiredHint": "請執行 {{tool}} 命令重新整理登入",
     "queryFailed": "查詢失敗",
-    "refresh": "重新整理"
+    "refresh": "重新整理",
+    "agyGeminiFiveHour": "Gemini · 5 小时",
+    "agyGeminiWeekly": "Gemini · 每周",
+    "agyArgonWeekly": "Gemini Argon · 每周",
+    "agyThirdPartyFiveHour": "Claude / GPT · 5 小时",
+    "agyThirdPartyWeekly": "Claude / GPT · 每周"
+  },
+  "agy": {
+    "authMode": "接入方式",
+    "thirdParty": "第三方 API 网关",
+    "googleLogin": "Google 官方登录",
+    "officialHint": "跟随 Antigravity 当前登录的 Google 账号，不在此保存登录凭据。切换后请完全退出并重新打开 Antigravity。",
+    "gatewayHint": "写入 Antigravity 原生网关配置。地址末尾的 /v1 或 /v1beta 会自动移除，由 Antigravity 自行拼接。切换后请重启桌面版。",
+    "protocol": "接口协议",
+    "endpoint": "接口地址",
+    "models": "模型列表",
+    "modelId": "模型 ID",
+    "displayName": "显示名称（可选）",
+    "context": "上下文长度（Token）",
+    "output": "输出上限（Token，可选）",
+    "images": "支持图片（仅 Gemini 原生协议可传图）",
+    "addModel": "添加模型",
+    "defaultModel": "默认模型",
+    "modelHint": "留空时由 Antigravity 获取模型列表。非 Gemini / Claude / GPT 模型必须填写上下文长度；手填的模型参数请以供应商文档为准。",
+    "modelValidation": "模型 ID 不能重复或为空；非 Gemini / Claude / GPT 模型需填写上下文，且上下文至少为输出上限的两倍。",
+    "advancedJson": "高级 JSON 配置",
+    "invalidJson": "JSON 配置格式或字段类型有误"
   }
 }

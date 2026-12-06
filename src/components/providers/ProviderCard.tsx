@@ -271,14 +271,20 @@ export function ProviderCard({
 
   const isBoundCodexOfficial = codexOfficialIdentity === "managed_account";
   const usageEnabled =
-    provider.meta?.usage_script?.enabled ?? isBoundCodexOfficial;
+    provider.meta?.usage_script?.enabled ??
+    (isBoundCodexOfficial ||
+      (appId === "agy" && provider.category === "official"));
   const isOfficial = isOfficialProvider(provider, appId);
   const isOfficialSeed = isOfficialSeedProviderId(provider.id);
   const supportsOfficialSubscription =
-    isOfficial && ["claude", "codex", "gemini", "grokbuild"].includes(appId);
+    isOfficial &&
+    ["claude", "codex", "gemini", "grokbuild", "agy"].includes(appId);
   const isOfficialSubscriptionUsage =
     provider.meta?.usage_script?.templateType ===
-    TEMPLATE_TYPES.OFFICIAL_SUBSCRIPTION;
+      TEMPLATE_TYPES.OFFICIAL_SUBSCRIPTION ||
+    (appId === "agy" &&
+      provider.category === "official" &&
+      !provider.meta?.usage_script);
   const officialSubscriptionEnabled =
     supportsOfficialSubscription && usageEnabled && isOfficialSubscriptionUsage;
   // 官方判定只认显式 category === "official"（SSOT），不回退 isOfficial 的空字段启发式。
@@ -714,7 +720,9 @@ export function ProviderCard({
                 // (category === "official") 一律隐藏：它们 base_url 故意留空、走客户端
                 // 默认/OAuth 端点，cc-switch 没有可靠的探测目标（尤其 Claude Desktop
                 // 官方是原生 1P 模式，根本不在请求路径上）。
-                onTest && appId !== "mcode" && provider.category !== "official"
+                onTest &&
+                !["mcode", "agy"].includes(appId) &&
+                provider.category !== "official"
                   ? () => onTest(provider)
                   : undefined
               }
@@ -734,7 +742,9 @@ export function ProviderCard({
               }
               onDisableOmo={handleDisableAnyOmo}
               onOpenTerminal={
-                onOpenTerminal ? () => onOpenTerminal(provider) : undefined
+                onOpenTerminal && appId !== "agy"
+                  ? () => onOpenTerminal(provider)
+                  : undefined
               }
               isAutoFailoverEnabled={isAutoFailoverEnabled}
               isInFailoverQueue={isInFailoverQueue}

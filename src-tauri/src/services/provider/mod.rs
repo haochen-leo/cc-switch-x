@@ -137,6 +137,80 @@ mod tests {
     use std::sync::{Arc, Mutex, OnceLock};
     use tempfile::TempDir;
 
+    #[test]
+    #[serial]
+    fn agy_switch_roundtrip_preserves_native_settings_and_current_on_failure() {
+        let _home = crate::test_support::TestHome::new();
+        let state = AppState::new(Arc::new(Database::memory().unwrap()));
+        let native = json!({"plugins":{"enabled":true},"userSettings":{"theme":"dark"}});
+        write_json_file(&crate::agy_config::config_path(), &native).unwrap();
+        let cards = ProviderService::list(&state, AppType::Agy).unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(
+            ProviderService::current(&state, AppType::Agy).unwrap(),
+            "agy-official"
+        );
+        let mut third_party = Provider::with_id(
+            "relay".into(),
+            "Relay".into(),
+            json!({
+                "env":{"GEMINI_API_KEY":"test-key","GOOGLE_GEMINI_BASE_URL":"https://relay.example/v1"},
+                "gateway":{"wireProtocol":"openai","models":["gpt-test"]}
+            }),
+            None,
+        );
+        third_party.category = Some("custom".into());
+        ProviderService::add(&state, AppType::Agy, third_party, true).unwrap();
+        // 新建卡片不自动切换原生登录。
+        assert_eq!(
+            read_json_file::<Value>(&crate::agy_config::config_path()).unwrap(),
+            native
+        );
+        ProviderService::switch(&state, AppType::Agy, "relay").unwrap();
+        assert_eq!(
+            ProviderService::current(&state, AppType::Agy).unwrap(),
+            "relay"
+        );
+        let active: Value = read_json_file(&crate::agy_config::config_path()).unwrap();
+        assert_eq!(active["gateway"]["url"], "https://relay.example");
+        assert_eq!(active["userSettings"], native["userSettings"]);
+        ProviderService::switch(&state, AppType::Agy, "agy-official").unwrap();
+        assert_eq!(
+            read_json_file::<Value>(&crate::agy_config::config_path()).unwrap(),
+            native
+        );
+        std::fs::write(crate::agy_config::config_path(), "invalid json").unwrap();
+        assert!(ProviderService::switch(&state, AppType::Agy, "relay").is_err());
+        assert_eq!(
+            ProviderService::current(&state, AppType::Agy).unwrap(),
+            "agy-official"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn agy_imports_existing_gateway_without_rewriting_native_configuration() {
+        let _home = crate::test_support::TestHome::new();
+        let state = AppState::new(Arc::new(Database::memory().unwrap()));
+        let config = json!({"gateway":{"enabled":true,"url":"https://relay.example","apiKey":"unit-key","wireProtocol":"genai"},"userSettings":{"keep":true}});
+        write_json_file(&crate::agy_config::config_path(), &config).unwrap();
+        let before = std::fs::read(crate::agy_config::config_path()).unwrap();
+        let cards = ProviderService::list(&state, AppType::Agy).unwrap();
+        assert_eq!(cards.len(), 2);
+        assert_eq!(
+            cards["default"].settings_config["env"]["GEMINI_API_KEY"],
+            "unit-key"
+        );
+        assert_eq!(
+            ProviderService::current(&state, AppType::Agy).unwrap(),
+            "default"
+        );
+        assert_eq!(
+            std::fs::read(crate::agy_config::config_path()).unwrap(),
+            before
+        );
+    }
+
     struct TempHome {
         #[allow(dead_code)]
         dir: TempDir,
@@ -5759,6 +5833,31 @@ impl ProviderService {
         state: &AppState,
         app_type: AppType,
     ) -> Result<IndexMap<String, Provider>, AppError> {
+        if app_type == AppType::Agy && state.db.get_all_providers("agy")?.is_empty() {
+            // 首次只读导入，防止新建第三方卡时自动覆盖正在使用的 Google 登录配置。
+            let live = crate::agy_config::read_live_settings()?;
+            let mut official = Provider::with_id(
+                "agy-official".into(),
+                "Google Official".into(),
+                serde_json::json!({}),
+                None,
+            );
+            official.category = Some("official".into());
+            official.icon = Some("antigravity".into());
+            state.db.save_provider("agy", &official)?;
+            let current = if live.get("gateway").is_some() {
+                let mut imported =
+                    Provider::with_id("default".into(), "Imported gateway".into(), live, None);
+                imported.category = Some("custom".into());
+                imported.icon = Some("antigravity".into());
+                state.db.save_provider("agy", &imported)?;
+                "default"
+            } else {
+                "agy-official"
+            };
+            state.db.set_current_provider("agy", current)?;
+            crate::settings::set_current_provider(&app_type, Some(current))?;
+        }
         if app_type == AppType::Pi {
             return pi::list(state);
         }
@@ -6652,6 +6751,9 @@ impl ProviderService {
             }
         }
 
+        if app_type == AppType::Agy {
+            Self::validate_provider_settings(&app_type, provider)?;
+        }
         let mut result = SwitchResult::default();
 
         // Backfill: Backfill current live config to current provider
@@ -6805,19 +6907,26 @@ impl ProviderService {
                 live::preflight_codex_live_write_for_state(state, provider)?;
             }
 
+            if app_type == AppType::Agy {
+                // 写入失败时不能移动 current，否则下次切换会回填到错误卡片。
+                crate::agy_config::write_live(provider)?;
+            }
+
             // Additive mode apps skip setting is_current (no such concept).
             if !app_type.is_additive_mode() {
                 crate::settings::set_current_provider(&app_type, Some(id))?;
                 state.db.set_current_provider(app_type.as_str(), id)?;
             }
 
-            // Sync to live (write_gemini_live handles security flag internally for Gemini).
-            Self::write_preflighted_or_current_live(
-                state,
-                &app_type,
-                provider,
-                preflighted_provider.as_ref(),
-            )?;
+            if app_type != AppType::Agy {
+                // Sync to live (write_gemini_live handles security flag internally for Gemini).
+                Self::write_preflighted_or_current_live(
+                    state,
+                    &app_type,
+                    provider,
+                    preflighted_provider.as_ref(),
+                )?;
+            }
         }
 
         // A material-less official Codex provider gets a config-only live
@@ -7179,7 +7288,7 @@ impl ProviderService {
             AppType::OpenCode => Self::extract_opencode_common_config(&provider.settings_config),
             AppType::OpenClaw => Self::extract_openclaw_common_config(&provider.settings_config),
             AppType::Hermes => Ok(String::new()), // Hermes doesn't use common config snippets
-            AppType::Pi | AppType::Mcode => Ok(String::new()),
+            AppType::Pi | AppType::Mcode | AppType::Agy => Ok(String::new()),
         }
     }
 
@@ -7197,7 +7306,7 @@ impl ProviderService {
             AppType::OpenCode => Self::extract_opencode_common_config(settings_config),
             AppType::OpenClaw => Self::extract_openclaw_common_config(settings_config),
             AppType::Hermes => Ok(String::new()), // Hermes doesn't use common config snippets
-            AppType::Pi | AppType::Mcode => Ok(String::new()),
+            AppType::Pi | AppType::Mcode | AppType::Agy => Ok(String::new()),
         }
     }
 
@@ -8032,6 +8141,9 @@ impl ProviderService {
 
     fn validate_provider_settings(app_type: &AppType, provider: &Provider) -> Result<(), AppError> {
         match app_type {
+            AppType::Agy => {
+                crate::agy_config::projection(provider)?;
+            }
             AppType::Claude => {
                 if !provider.settings_config.is_object() {
                     return Err(AppError::localized(
@@ -8302,7 +8414,7 @@ impl ProviderService {
 
                 Ok((api_key, base_url))
             }
-            AppType::Gemini => {
+            AppType::Gemini | AppType::Agy => {
                 use crate::gemini_config::json_to_env;
 
                 let env_map = json_to_env(&provider.settings_config)?;

@@ -588,6 +588,7 @@ impl SkillService {
                     return Ok(custom.join("skills"));
                 }
             }
+            AppType::Agy => anyhow::bail!("Antigravity 暂未接入 Skills 管理"),
             AppType::ClaudeDesktop | AppType::Mcode => {}
             AppType::Codex => {
                 if let Some(custom) = crate::settings::get_codex_override_dir() {
@@ -630,6 +631,7 @@ impl SkillService {
         let home = crate::config::get_home_dir();
 
         Ok(match app {
+            AppType::Agy => unreachable!("handled above"),
             AppType::Mcode => crate::mcode_config::data_dir().join("skills"),
             AppType::Claude => home.join(".claude").join("skills"),
             AppType::ClaudeDesktop => home.join(".claude-desktop").join("skills"),
@@ -697,7 +699,8 @@ impl SkillService {
 
     fn validate_skill_storage_destination(ssot_dir: &Path) -> Result<()> {
         for app in AppType::all() {
-            if matches!(app, AppType::ClaudeDesktop) {
+            // 未接入 Skills 管理的应用不参与存储迁移的目录校验。
+            if matches!(app, AppType::ClaudeDesktop | AppType::Agy) {
                 continue;
             }
             let app_dir = Self::get_app_skills_dir(&app)?;
@@ -2668,7 +2671,7 @@ impl SkillService {
 
     /// Caller must hold either the Skills state read or write guard.
     fn sync_to_app_unlocked(db: &Arc<Database>, app: &AppType) -> Result<()> {
-        if matches!(app, AppType::ClaudeDesktop | AppType::Pi) {
+        if matches!(app, AppType::ClaudeDesktop | AppType::Agy | AppType::Pi) {
             return Ok(());
         }
 
