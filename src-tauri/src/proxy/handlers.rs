@@ -10,7 +10,7 @@
 use super::{
     content_encoding::{decompress_body, get_content_encoding, is_supported_content_encoding},
     error_mapper::{get_error_message, map_proxy_error_to_status},
-    forwarder::ActiveConnectionGuard,
+    forwarder::{ActiveConnectionGuard, ForwardError, ForwardResult},
     handler_config::{
         claude_stream_usage_event_filter, codex_stream_usage_event_filter, CLAUDE_PARSER_CONFIG,
         CODEX_PARSER_CONFIG, GEMINI_PARSER_CONFIG, OPENAI_PARSER_CONFIG,
@@ -50,7 +50,7 @@ use crate::app_config::AppType;
 use crate::database::PRICING_SOURCE_REQUEST;
 use axum::{
     extract::State,
-    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
+    http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
     response::IntoResponse,
     Json,
 };
@@ -1346,28 +1346,19 @@ async fn handle_responses_for_app(
         .unwrap_or(false);
     let codex_tool_context = transform_codex_chat::build_codex_tool_context_from_request(&body);
 
-    let forwarder = ctx.create_forwarder(&state);
-    let mut result = match forwarder
-        .forward_with_retry(
-            &app_type,
-            method,
-            &endpoint,
-            body,
-            headers,
-            extensions,
-            ctx.get_providers(),
-        )
-        .await
-    {
-        Ok(result) => result,
-        Err(mut err) => {
-            if let Some(provider) = err.provider.take() {
-                ctx.provider = provider;
+    let mut result =
+        match forward_responses_request(&state, &ctx, method, &endpoint, body, headers, extensions)
+            .await
+        {
+            Ok(result) => result,
+            Err(mut err) => {
+                if let Some(provider) = err.provider.take() {
+                    ctx.provider = provider;
+                }
+                log_forward_error(&state, &ctx, is_stream, &err.error);
+                return build_codex_proxy_error_response(&ctx, &endpoint, &err.error);
             }
-            log_forward_error(&state, &ctx, is_stream, &err.error);
-            return build_codex_proxy_error_response(&ctx, &endpoint, &err.error);
-        }
-    };
+        };
 
     let connection_guard = result.connection_guard.take();
     let codex_responses_transform = result.codex_responses_transform.take();
@@ -1569,47 +1560,19 @@ async fn handle_responses_compact_for_app(
         .unwrap_or(false);
     let codex_tool_context = transform_codex_chat::build_codex_tool_context_from_request(&body);
 
-    let forwarder = ctx.create_forwarder(&state);
-    let providers = ctx.get_providers();
-    let provider_count = providers.len();
-    let mut forward_result = None;
-    for (index, provider) in providers.into_iter().enumerate() {
-        match forwarder
-            .forward_with_retry(
-                &app_type,
-                method.clone(),
-                &endpoint,
-                body.clone(),
-                headers.clone(),
-                extensions.clone(),
-                vec![provider],
-            )
+    let mut result =
+        match forward_responses_request(&state, &ctx, method, &endpoint, body, headers, extensions)
             .await
         {
-            Ok(result) => {
-                forward_result = Some(result);
-                break;
-            }
+            Ok(result) => result,
             Err(mut err) => {
                 if let Some(provider) = err.provider.take() {
                     ctx.provider = provider;
                 }
-                let has_next = index + 1 < provider_count;
-                if has_next && compact_fallback_error_is_retryable(&err.error) {
-                    log::warn!(
-                        "[{}] Compact 降级候选失败，继续下一个模型: provider={}, error={}",
-                        tag,
-                        ctx.provider.name,
-                        err.error
-                    );
-                    continue;
-                }
                 log_forward_error(&state, &ctx, is_stream, &err.error);
                 return build_codex_proxy_error_response(&ctx, &endpoint, &err.error);
             }
-        }
-    }
-    let mut result = forward_result.ok_or(ProxyError::NoAvailableProvider)?;
+        };
 
     let connection_guard = result.connection_guard.take();
     let codex_responses_transform = result.codex_responses_transform.take();
@@ -1653,6 +1616,68 @@ async fn handle_responses_compact_for_app(
         transform_context,
     )
     .await
+}
+
+async fn forward_responses_request(
+    state: &ProxyState,
+    ctx: &RequestContext,
+    method: Method,
+    endpoint: &str,
+    body: Value,
+    headers: HeaderMap,
+    extensions: Extensions,
+) -> Result<ForwardResult, ForwardError> {
+    let forwarder = ctx.create_forwarder(state);
+    let providers = ctx.get_providers();
+    if !ctx.is_compact {
+        return forwarder
+            .forward_with_retry(
+                &ctx.app_type,
+                method,
+                endpoint,
+                body,
+                headers,
+                extensions,
+                providers,
+            )
+            .await;
+    }
+
+    // 本地压缩走 /responses，但候选链须复用 /responses/compact 的语义：
+    // 即使普通故障转移关闭，遇到小模型上下文超限等候选错误也要继续尝试。
+    let provider_count = providers.len();
+    for (index, provider) in providers.into_iter().enumerate() {
+        match forwarder
+            .forward_with_retry(
+                &ctx.app_type,
+                method.clone(),
+                endpoint,
+                body.clone(),
+                headers.clone(),
+                extensions.clone(),
+                vec![provider],
+            )
+            .await
+        {
+            Ok(result) => return Ok(result),
+            Err(err) => {
+                if index + 1 < provider_count && compact_fallback_error_is_retryable(&err.error) {
+                    log::warn!(
+                        "[{}] Compact 降级候选失败，继续下一个模型: provider={}, error={}",
+                        ctx.tag,
+                        err.provider.as_ref().unwrap_or(&ctx.provider).name,
+                        err.error
+                    );
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err(ForwardError {
+        error: ProxyError::NoAvailableProvider,
+        provider: None,
+    })
 }
 
 fn compact_fallback_error_is_retryable(error: &ProxyError) -> bool {

@@ -570,6 +570,215 @@ mod tests {
         body: Value,
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn codex_compaction_retries_candidates_with_normal_failover_disabled() {
+        let _home = crate::test_support::TestHome::new();
+        let captured = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let failure_status = Arc::new(std::sync::atomic::AtomicU16::new(400));
+        let upstream = {
+            let captured = captured.clone();
+            let failure_status = failure_status.clone();
+            move |uri: axum::http::Uri, axum::Json(body): axum::Json<Value>| {
+                let captured = captured.clone();
+                let failure_status = failure_status.clone();
+                async move {
+                    captured
+                        .lock()
+                        .await
+                        .push((uri.path().to_string(), body.clone()));
+                    if body["model"] == "gpt-5.6-luna" {
+                        let status = failure_status.load(std::sync::atomic::Ordering::Relaxed);
+                        return (
+                            StatusCode::from_u16(status).unwrap(),
+                            axum::Json(json!({"error": {"message": match status {
+                                400 => "maximum context length exceeded",
+                                401 => "invalid API key",
+                                _ => "rate limit exceeded",
+                            }}})),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "id": "resp_compact_fallback",
+                            "object": "response",
+                            "status": "completed",
+                            "model": body["model"],
+                            "output": [{
+                                "type": "message", "role": "assistant", "status": "completed",
+                                "content": [{"type": "output_text", "text": "Task checkpoint."}]
+                            }],
+                            "usage": {"input_tokens": 10, "output_tokens": 3, "total_tokens": 13}
+                        })),
+                    )
+                }
+            }
+        };
+        // 通过本地 HTTP 注入候选故障，验证真实路由、转换及重试链，不依赖云端限流。
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind fault-injection upstream");
+        let upstream_addr = listener.local_addr().unwrap();
+        let upstream_app = Router::new()
+            .route("/v1/responses", post(upstream.clone()))
+            .route("/v1/responses/compact", post(upstream));
+        let upstream_handle = tokio::spawn(async move {
+            axum::serve(listener, upstream_app).await.unwrap();
+        });
+
+        let db = Arc::new(Database::memory().unwrap());
+        let mut config = db.get_proxy_config_for_app("codex").await.unwrap();
+        config.auto_failover_enabled = false;
+        config.retry_429_max_retries = 1;
+        config.retry_429_initial_delay_ms = 1;
+        db.update_proxy_config_for_app(config).await.unwrap();
+        for id in ["luna-provider", "flash-provider"] {
+            let provider = Provider::with_id(
+                id.to_string(),
+                id.to_string(),
+                json!({
+                    "base_url": format!("http://{upstream_addr}/v1"),
+                    "auth": {"OPENAI_API_KEY": "test-key"}
+                }),
+                None,
+            );
+            db.save_provider("codex", &provider).unwrap();
+        }
+        let mut aggregate = Provider::with_id(
+            "compact-aggregate".to_string(),
+            "Compact aggregate".to_string(),
+            json!({
+                "modelCatalog": {"models": [
+                    {"model": "gpt-5.6-luna"}, {"model": "test-flash"}
+                ]},
+                "codexAggregateRoutes": {
+                    "gpt-5.6-luna": {"providerId": "luna-provider", "model": "gpt-5.6-luna"},
+                    "test-flash": {"providerId": "flash-provider", "model": "test-flash"}
+                }
+            }),
+            None,
+        );
+        aggregate.meta = Some(ProviderMeta {
+            provider_type: Some("codex_aggregate".to_string()),
+            ..Default::default()
+        });
+        db.save_provider("codex", &aggregate).unwrap();
+        db.set_current_provider("codex", &aggregate.id).unwrap();
+
+        let proxy = ProxyServer::new(
+            ProxyConfig {
+                listen_port: 0,
+                enable_logging: false,
+                ..ProxyConfig::default()
+            },
+            db.clone(),
+            None,
+        );
+        let proxy_info = proxy.start().await.unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap();
+        // 原路由存在时只用原模型；普通采样也不借压缩降级链绕过严格路由。
+        let cases = [
+            (
+                "/v1/responses",
+                true,
+                "retired/model",
+                400,
+                vec!["gpt-5.6-luna", "test-flash"],
+                true,
+            ),
+            (
+                "/v1/responses",
+                true,
+                "retired/model",
+                401,
+                vec!["gpt-5.6-luna", "test-flash"],
+                true,
+            ),
+            (
+                "/v1/responses",
+                true,
+                "retired/model",
+                429,
+                vec!["gpt-5.6-luna", "gpt-5.6-luna", "test-flash"],
+                true,
+            ),
+            (
+                "/v1/responses/compact",
+                true,
+                "retired/model",
+                400,
+                vec!["gpt-5.6-luna", "test-flash"],
+                true,
+            ),
+            (
+                "/v1/responses",
+                true,
+                "gpt-5.6-luna",
+                400,
+                vec!["gpt-5.6-luna"],
+                false,
+            ),
+            (
+                "/v1/responses",
+                false,
+                "gpt-5.6-luna",
+                400,
+                vec!["gpt-5.6-luna"],
+                false,
+            ),
+            ("/v1/responses", false, "retired/model", 400, vec![], false),
+        ];
+        for (path, compact, model, status, expected_models, success) in cases {
+            captured.lock().await.clear();
+            failure_status.store(status, std::sync::atomic::Ordering::Relaxed);
+            let prompt = if compact {
+                "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary."
+            } else {
+                "Continue the task."
+            };
+            let response = client
+                .post(format!("http://127.0.0.1:{}{path}", proxy_info.port))
+                .json(&json!({
+                    "model": model,
+                    "input": [{"type": "message", "role": "user", "content": prompt}]
+                }))
+                .send()
+                .await
+                .unwrap();
+            let response_status = response.status();
+            let response_body = response.text().await.unwrap();
+            assert_eq!(
+                response_status.is_success(),
+                success,
+                "{path} {model} {status}: {response_body}"
+            );
+            if success {
+                let body: Value = serde_json::from_str(&response_body).unwrap();
+                assert_eq!(body["model"], "test-flash");
+            }
+            let requests = captured.lock().await;
+            let models: Vec<_> = requests
+                .iter()
+                .map(|(_, body)| body["model"].as_str().unwrap())
+                .collect();
+            assert_eq!(models, expected_models, "{path} {model} {status}");
+            assert!(requests
+                .iter()
+                .all(|(upstream_path, _)| upstream_path == path));
+            assert_eq!(
+                db.get_current_provider("codex").unwrap().as_deref(),
+                Some(aggregate.id.as_str())
+            );
+        }
+        proxy.stop().await.unwrap();
+        upstream_handle.abort();
+    }
+
     /// A base URL pasted as a complete endpoint with the full-URL switch left off
     /// must derive the sibling standalone endpoint instead of having the
     /// standalone path appended to it.

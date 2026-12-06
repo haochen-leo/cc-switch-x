@@ -3,8 +3,9 @@
 //! Codex local compaction stores the generated handoff summary as an ordinary
 //! user message. Third-party upstreams then see the summary as fresh user input.
 //! Codex also stores marked runtime context such as subagent notifications as
-//! user messages. This normalizer keeps the content but restores marked context
-//! to assistant output so upstream models do not treat it as fresh user intent.
+//! user messages. This normalizer marks them as historical context and restores
+//! earlier messages to assistant output. The final message stays user input so
+//! continuing after compaction or a notification does not become assistant prefill.
 
 use serde_json::Value;
 
@@ -24,13 +25,30 @@ pub(crate) fn normalize_codex_user_role_context_messages(body: &mut Value) -> us
 fn normalize_input(input: &mut Value) -> usize {
     match input {
         Value::String(text) => normalize_text(text) as usize,
-        Value::Array(items) => items.iter_mut().map(normalize_item).sum(),
-        Value::Object(_) => normalize_item(input),
+        Value::Array(items) => {
+            // 桥接时可能丢弃尾部 reasoning 等元数据；按最后一条对话消息判断，
+            // 避免转换后又以 assistant prefill 结尾。
+            let last_message = items.iter().rposition(|item| {
+                matches!(
+                    item.get("type").and_then(Value::as_str),
+                    None | Some("message" | "input_text")
+                ) && !matches!(
+                    item.get("role").and_then(Value::as_str),
+                    Some("system" | "developer")
+                )
+            });
+            items
+                .iter_mut()
+                .enumerate()
+                .map(|(index, item)| normalize_item(item, Some(index) != last_message))
+                .sum()
+        }
+        Value::Object(_) => normalize_item(input, false),
         _ => 0,
     }
 }
 
-fn normalize_item(item: &mut Value) -> usize {
+fn normalize_item(item: &mut Value, as_assistant: bool) -> usize {
     let item_type = item.get("type").and_then(Value::as_str).map(str::to_string);
     let role = item.get("role").and_then(Value::as_str).map(str::to_string);
 
@@ -53,9 +71,9 @@ fn normalize_item(item: &mut Value) -> usize {
         None | Some("message") => {
             let normalized = object
                 .get_mut("content")
-                .map(normalize_content_as_assistant_output)
+                .map(|content| normalize_content(content, as_assistant))
                 .unwrap_or(0);
-            if normalized > 0 {
+            if normalized > 0 && as_assistant {
                 object.insert("role".to_string(), Value::String("assistant".to_string()));
             }
             normalized
@@ -64,14 +82,19 @@ fn normalize_item(item: &mut Value) -> usize {
     }
 }
 
-fn normalize_content_as_assistant_output(content: &mut Value) -> usize {
+fn normalize_content(content: &mut Value, as_assistant: bool) -> usize {
+    let text_type = if as_assistant {
+        "output_text"
+    } else {
+        "input_text"
+    };
     match content {
         Value::String(text) => {
             let Some(normalized) = normalized_context_text(text) else {
                 return 0;
             };
             *content = Value::Array(vec![serde_json::json!({
-                "type": "output_text",
+                "type": text_type,
                 "text": normalized,
             })]);
             1
@@ -86,7 +109,7 @@ fn normalize_content_as_assistant_output(content: &mut Value) -> usize {
                     .unwrap_or(false);
                 if normalized {
                     if let Some(object) = part.as_object_mut() {
-                        object.insert("type".to_string(), Value::String("output_text".to_string()));
+                        object.insert("type".to_string(), Value::String(text_type.to_string()));
                     }
                 }
                 normalized as usize
@@ -173,7 +196,7 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_responses_message_handoff() {
+    fn keeps_trailing_responses_handoff_as_user_input() {
         let mut body = json!({
             "model": "qwen",
             "input": [{
@@ -188,8 +211,8 @@ mod tests {
 
         assert_eq!(normalize_codex_user_role_context_messages(&mut body), 1);
         let text = body["input"][0]["content"][0]["text"].as_str().unwrap();
-        assert_eq!(body["input"][0]["role"], "assistant");
-        assert_eq!(body["input"][0]["content"][0]["type"], "output_text");
+        assert_eq!(body["input"][0]["role"], "user");
+        assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
         assert!(text.starts_with("<conversation-checkpoint>"));
         assert!(text.contains("historical context"));
         assert!(text.contains("The user has sent a new message: continue the task."));
@@ -197,7 +220,7 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_subagent_notification_as_assistant_output() {
+    fn keeps_trailing_subagent_notification_as_user_input() {
         let mut body = json!({
             "model": "qwen",
             "input": [{
@@ -211,8 +234,8 @@ mod tests {
         });
 
         assert_eq!(normalize_codex_user_role_context_messages(&mut body), 1);
-        assert_eq!(body["input"][0]["role"], "assistant");
-        assert_eq!(body["input"][0]["content"][0]["type"], "output_text");
+        assert_eq!(body["input"][0]["role"], "user");
+        assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
         assert!(body["input"][0]["content"][0]["text"]
             .as_str()
             .unwrap()
@@ -220,7 +243,7 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_turn_aborted_as_assistant_output() {
+    fn keeps_trailing_turn_aborted_as_user_input() {
         let mut body = json!({
             "model": "qwen",
             "input": [{
@@ -234,12 +257,59 @@ mod tests {
         });
 
         assert_eq!(normalize_codex_user_role_context_messages(&mut body), 1);
-        assert_eq!(body["input"][0]["role"], "assistant");
-        assert_eq!(body["input"][0]["content"][0]["type"], "output_text");
+        assert_eq!(body["input"][0]["role"], "user");
+        assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
         assert!(body["input"][0]["content"][0]["text"]
             .as_str()
             .unwrap()
             .starts_with("<turn_aborted>"));
+    }
+
+    #[test]
+    fn normalizes_earlier_context_as_assistant_output() {
+        for context in [
+            handoff_text("Continue the task."),
+            "<subagent_notification>done</subagent_notification>".to_string(),
+            "<turn_aborted>interrupted</turn_aborted>".to_string(),
+        ] {
+            let mut body = json!({
+                "input": [
+                    {"role": "user", "content": context},
+                    {"role": "user", "content": "Continue."}
+                ]
+            });
+            assert_eq!(normalize_codex_user_role_context_messages(&mut body), 1);
+            assert_eq!(body["input"][0]["role"], "assistant");
+            assert_eq!(body["input"][0]["content"][0]["type"], "output_text");
+            assert_eq!(body["input"][1]["role"], "user");
+        }
+    }
+
+    #[test]
+    fn keeps_last_context_as_user_before_trailing_metadata() {
+        let mut body = json!({
+            "input": [
+                {"role": "user", "content": handoff_text("Continue the task.")},
+                {"type": "reasoning", "summary": []},
+                {"role": "developer", "content": "Runtime context"}
+            ]
+        });
+        assert_eq!(normalize_codex_user_role_context_messages(&mut body), 1);
+        assert_eq!(body["input"][0]["role"], "user");
+        assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
+        let normalized = body.clone();
+        assert_eq!(normalize_codex_user_role_context_messages(&mut body), 0);
+        assert_eq!(body, normalized);
+    }
+
+    #[test]
+    fn keeps_single_message_object_as_user_input() {
+        let mut body = json!({
+            "input": {"role": "user", "content": handoff_text("Continue the task.")}
+        });
+        assert_eq!(normalize_codex_user_role_context_messages(&mut body), 1);
+        assert_eq!(body["input"]["role"], "user");
+        assert_eq!(body["input"]["content"][0]["type"], "input_text");
     }
 
     #[test]

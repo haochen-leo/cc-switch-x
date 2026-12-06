@@ -39,6 +39,8 @@ pub struct RequestContext {
     pub request_id: String,
     /// 客户端请求端点
     pub endpoint: String,
+    /// 压缩请求，包括通过普通 /responses 发送的本地压缩。
+    pub is_compact: bool,
     /// 应用级代理配置（per-app，包含重试次数和超时配置）
     pub app_config: AppProxyConfig,
     /// 选中的 Provider（故障转移链的第一个）
@@ -234,6 +236,7 @@ impl RequestContext {
             start_time,
             request_id,
             endpoint: String::new(),
+            is_compact,
             app_config,
             provider,
             providers,
