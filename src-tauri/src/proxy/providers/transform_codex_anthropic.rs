@@ -562,7 +562,9 @@ pub(crate) fn responses_request_to_anthropic_prepared(
             }
             if let Some(tool_choice) = result.get_mut("tool_choice").and_then(Value::as_object_mut)
             {
-                tool_choice.insert("disable_parallel_tool_use".to_string(), json!(true));
+                if tool_choice.get("type").and_then(Value::as_str) != Some("none") {
+                    tool_choice.insert("disable_parallel_tool_use".to_string(), json!(true));
+                }
             }
         }
     }
@@ -1944,6 +1946,31 @@ mod tests {
         }));
         assert_eq!(messages[2]["role"], "user");
         assert_eq!(result["thinking"]["type"], "adaptive");
+    }
+
+    #[test]
+    fn test_compaction_tool_choice_none_omits_disable_parallel_tool_use() {
+        let input = json!({
+            "model": "claude-sonnet-4-5",
+            "max_output_tokens": 4096,
+            "tools": [{
+                "type": "function",
+                "name": "exec_command",
+                "description": "Run shell command",
+                "parameters": {"type": "object"}
+            }],
+            "tool_choice": "none",
+            "parallel_tool_calls": false,
+            "input": [
+                {"role": "user", "content": "You are performing a CONTEXT CHECKPOINT COMPACTION."}
+            ]
+        });
+
+        let result = responses_request_to_anthropic(input, 4096).unwrap();
+        assert_eq!(result["tool_choice"], json!({ "type": "none" }));
+        assert!(result["tool_choice"]
+            .get("disable_parallel_tool_use")
+            .is_none());
     }
 
     #[test]

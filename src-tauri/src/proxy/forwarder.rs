@@ -465,6 +465,7 @@ impl RequestForwarder {
                     extensions,
                     adapter,
                     is_routed_target,
+                    false,
                 )
                 .await;
 
@@ -823,7 +824,7 @@ impl RequestForwarder {
                         connection_guard: None,
                     });
                 }
-                Err(e) => {
+                Err(mut e) => {
                     // 检测是否需要触发整流器（仅 Claude/ClaudeAuth 供应商）
                     let mut signature_rectifier_non_retryable_client_error = false;
 
@@ -863,6 +864,7 @@ impl RequestForwarder {
                                     &extensions,
                                     adapter.as_ref(),
                                     is_routed_target,
+                                    false,
                                 )
                                 .await
                             {
@@ -1016,6 +1018,7 @@ impl RequestForwarder {
                                         &extensions,
                                         adapter.as_ref(),
                                         is_routed_target,
+                                        false,
                                     )
                                     .await
                                 {
@@ -1190,6 +1193,7 @@ impl RequestForwarder {
                                     &extensions,
                                     adapter.as_ref(),
                                     is_routed_target,
+                                    false,
                                 )
                                 .await
                             {
@@ -1296,6 +1300,105 @@ impl RequestForwarder {
                             error: e,
                             provider: Some(provider.clone()),
                         });
+                    }
+
+                    if self
+                        .should_retry_compaction_without_tool_choice(
+                            app_type,
+                            provider,
+                            endpoint,
+                            &provider_body,
+                            is_routed_target,
+                            &e,
+                        )
+                        .await
+                    {
+                        log::info!(
+                            "[{app_type_str}] [RECT-030] provider={} 拒绝了本地压缩请求，保留 tools 并去掉 tool_choice 后重试一次",
+                            provider.id
+                        );
+                        match self
+                            .forward(
+                                app_type,
+                                &method,
+                                provider,
+                                endpoint,
+                                &provider_body,
+                                &headers,
+                                &extensions,
+                                adapter.as_ref(),
+                                is_routed_target,
+                                true,
+                            )
+                            .await
+                        {
+                            Ok((
+                                response,
+                                claude_api_format,
+                                outbound_model,
+                                codex_responses_transform,
+                            )) => {
+                                log::info!(
+                                    "[{app_type_str}] [RECT-031] 压缩去 tool_choice 重试成功"
+                                );
+                                self.record_success_result(
+                                    &provider.id,
+                                    app_type_str,
+                                    used_half_open_permit,
+                                )
+                                .await;
+
+                                {
+                                    let mut current_providers =
+                                        self.current_providers.write().await;
+                                    current_providers.insert(
+                                        app_type_str.to_string(),
+                                        (provider.id.clone(), provider.name.clone()),
+                                    );
+                                }
+
+                                {
+                                    let mut status = self.status.write().await;
+                                    status.success_requests += 1;
+                                    status.last_error = None;
+                                    let should_switch = !self.suppress_current_provider_sync
+                                        && self.current_provider_id_at_start.as_str()
+                                            != provider.id.as_str();
+                                    if should_switch {
+                                        status.failover_count += 1;
+                                        let fm = self.failover_manager.clone();
+                                        let ah = self.app_handle.clone();
+                                        let pid = provider.id.clone();
+                                        let pname = provider.name.clone();
+                                        let at = app_type_str.to_string();
+                                        tokio::spawn(async move {
+                                            let _ =
+                                                fm.try_switch(ah.as_ref(), &at, &pid, &pname).await;
+                                        });
+                                    }
+                                    if status.total_requests > 0 {
+                                        status.success_rate = (status.success_requests as f32
+                                            / status.total_requests as f32)
+                                            * 100.0;
+                                    }
+                                }
+
+                                return Ok(ForwardResult {
+                                    response,
+                                    provider: provider.clone(),
+                                    claude_api_format,
+                                    outbound_model,
+                                    codex_responses_transform,
+                                    connection_guard: None,
+                                });
+                            }
+                            Err(retry_err) => {
+                                log::warn!(
+                                    "[{app_type_str}] [RECT-032] 压缩去 tool_choice 重试仍失败: {retry_err}"
+                                );
+                                e = retry_err;
+                            }
+                        }
                     }
 
                     // 先分类错误，决定是否计入 provider 健康度
@@ -1421,6 +1524,7 @@ impl RequestForwarder {
         extensions: &Extensions,
         adapter: &dyn ProviderAdapter,
         is_routed_target: bool,
+        skip_compaction_tool_choice: bool,
     ) -> Result<
         (
             ProxyResponse,
@@ -1792,6 +1896,62 @@ impl RequestForwarder {
         // suffix and add the context-1m beta header.
         let mut codex_anthropic_one_m = false;
 
+        // Preserve prefix cache across third-party Codex local compaction turns:
+        // record non-compaction session tools and restore them when Codex clears `tools: []`.
+        let is_third_party_codex = matches!(app_type, AppType::Codex | AppType::GrokBuild)
+            && !codex_official_auth_passthrough
+            && (codex_responses_to_chat
+                || codex_responses_to_anthropic
+                || !super::providers::codex_native_responses_uses_openai_private_contract(
+                    provider,
+                    outbound_model.as_deref(),
+                ));
+        let is_local_compaction = is_third_party_codex
+            && super::handler_context::is_codex_local_compaction_request(&mapped_body);
+        if is_third_party_codex {
+            if let Some(tool_cache_key) =
+                self.codex_tool_cache_key(&mapped_body, provider, outbound_model.as_deref())
+            {
+                if !is_local_compaction {
+                    if let Some(tools) = mapped_body
+                        .get("tools")
+                        .and_then(Value::as_array)
+                        .filter(|tools| !tools.is_empty())
+                    {
+                        self.codex_chat_history
+                            .record_session_tools(
+                                &tool_cache_key,
+                                tools.clone(),
+                                mapped_body
+                                    .get("parallel_tool_calls")
+                                    .and_then(Value::as_bool),
+                            )
+                            .await;
+                    }
+                } else if mapped_body
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
+                {
+                    if let Some(profile) = self
+                        .codex_chat_history
+                        .cached_session_tools(&tool_cache_key)
+                        .await
+                    {
+                        let restored_count = profile.tools.len();
+                        mapped_body["tools"] = Value::Array(profile.tools);
+                        if let Some(parallel) = profile.parallel_tool_calls {
+                            mapped_body["parallel_tool_calls"] = Value::Bool(parallel);
+                        }
+                        log::debug!(
+                            "[Codex] Restored {restored_count} cached session tool(s) for local compaction (provider={})",
+                            provider.id
+                        );
+                    }
+                }
+            }
+        }
+
         // Preserve compaction tool handling on the Chat/Anthropic bridges.
         // Native Responses applies it only for the selected third-party dialect.
         if codex_responses_to_chat || codex_responses_to_anthropic {
@@ -1974,6 +2134,12 @@ impl RequestForwarder {
             )?;
             filtered_body = canonicalize_value(finalized.body);
             codex_responses_transform = Some(finalized.context);
+        }
+
+        if skip_compaction_tool_choice {
+            if let Some(obj) = filtered_body.as_object_mut() {
+                obj.remove("tool_choice");
+            }
         }
 
         // Bailian resolves `max` to each model's own highest level. Normalize
@@ -2862,6 +3028,105 @@ impl RequestForwarder {
         }
 
         Ok(mapped_body)
+    }
+
+    fn codex_tool_cache_key(
+        &self,
+        body: &Value,
+        provider: &Provider,
+        model: Option<&str>,
+    ) -> Option<String> {
+        let session_key = body
+            .get("prompt_cache_key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.session_client_provided
+                    .then_some(self.session_id.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })?;
+        Some(format!(
+            "{session_key}\0{}\0{}",
+            provider.id,
+            model.unwrap_or_default().trim()
+        ))
+    }
+
+    async fn should_retry_compaction_without_tool_choice(
+        &self,
+        app_type: &AppType,
+        provider: &Provider,
+        endpoint: &str,
+        body: &Value,
+        is_routed_target: bool,
+        error: &ProxyError,
+    ) -> bool {
+        if !matches!(app_type, AppType::Codex | AppType::GrokBuild)
+            || super::providers::is_codex_official_provider(provider)
+            || !matches!(error, ProxyError::UpstreamError { status: 400, .. })
+            || !super::handler_context::is_codex_local_compaction_request(body)
+        {
+            return false;
+        }
+        let mapped_body = self
+            .map_request_body_for_provider(app_type, provider, body, is_routed_target)
+            .unwrap_or_else(|_| body.clone());
+        let mut mapped_model: Option<String> = mapped_body
+            .get("model")
+            .and_then(Value::as_str)
+            .map(|m| super::model_mapper::strip_one_m_suffix_for_upstream(m).to_string())
+            .filter(|m| !m.is_empty());
+        if matches!(app_type, AppType::GrokBuild) {
+            let mut probe = mapped_body.clone();
+            super::providers::apply_codex_upstream_model(provider, &mut probe);
+            if let Some(m) = probe
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|m| !m.is_empty())
+            {
+                mapped_model =
+                    Some(super::model_mapper::strip_one_m_suffix_for_upstream(m).to_string());
+            }
+        }
+        let codex_responses_to_chat =
+            super::providers::should_convert_codex_responses_to_chat(provider, endpoint);
+        let codex_responses_to_anthropic =
+            super::providers::should_convert_codex_responses_to_anthropic(provider, endpoint);
+        if !codex_responses_to_chat
+            && !codex_responses_to_anthropic
+            && super::providers::codex_native_responses_uses_openai_private_contract(
+                provider,
+                mapped_model.as_deref(),
+            )
+        {
+            return false;
+        }
+        let has_tools_in_body = body
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| !tools.is_empty());
+        let has_web_search_history =
+            body.get("input")
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item.get("type").and_then(Value::as_str) == Some("web_search_call")
+                    })
+                });
+        if has_tools_in_body || has_web_search_history {
+            return true;
+        }
+        let Some(tool_cache_key) =
+            self.codex_tool_cache_key(&mapped_body, provider, mapped_model.as_deref())
+        else {
+            return false;
+        };
+        self.codex_chat_history
+            .cached_session_tools(&tool_cache_key)
+            .await
+            .is_some()
     }
 
     /// 故障转移开启时，成功不能只看上游响应头。

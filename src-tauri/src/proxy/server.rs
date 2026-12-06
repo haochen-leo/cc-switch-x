@@ -779,6 +779,291 @@ mod tests {
         upstream_handle.abort();
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn codex_compaction_preserves_session_tools_for_prefix_cache_across_third_party_protocols(
+    ) {
+        let _home = crate::test_support::TestHome::new();
+        let captured = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let reject_tool_choice_none = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let upstream = {
+            let captured = captured.clone();
+            let reject_tool_choice_none = reject_tool_choice_none.clone();
+            move |uri: axum::http::Uri, axum::Json(body): axum::Json<Value>| {
+                let captured = captured.clone();
+                let reject_tool_choice_none = reject_tool_choice_none.clone();
+                async move {
+                    let path = uri.path().to_string();
+                    captured.lock().await.push((path.clone(), body.clone()));
+                    if reject_tool_choice_none.load(std::sync::atomic::Ordering::Relaxed)
+                        && body.get("tool_choice").and_then(Value::as_str) == Some("none")
+                    {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            axum::Json(json!({
+                                "error": {
+                                    "message": "Invalid request Error: tool_choice=none not supported",
+                                    "type": "invalid_request_error"
+                                }
+                            })),
+                        );
+                    }
+                    if path.ends_with("/chat/completions") {
+                        return (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "id": "chatcmpl_1",
+                                "object": "chat.completion",
+                                "model": body["model"],
+                                "choices": [{
+                                    "index": 0,
+                                    "message": {"role": "assistant", "content": "checkpoint summary"},
+                                    "finish_reason": "stop"
+                                }],
+                                "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}
+                            })),
+                        );
+                    }
+                    if path.ends_with("/v1/messages") {
+                        return (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "id": "msg_1",
+                                "type": "message",
+                                "role": "assistant",
+                                "model": body["model"],
+                                "content": [{"type": "text", "text": "checkpoint summary"}],
+                                "stop_reason": "end_turn",
+                                "usage": {"input_tokens": 10, "output_tokens": 4}
+                            })),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "id": "resp_1",
+                            "object": "response",
+                            "status": "completed",
+                            "model": body["model"],
+                            "output": [{
+                                "type": "message",
+                                "role": "assistant",
+                                "status": "completed",
+                                "content": [{"type": "output_text", "text": "checkpoint summary"}]
+                            }],
+                            "usage": {"input_tokens": 10, "output_tokens": 4, "total_tokens": 14}
+                        })),
+                    )
+                }
+            }
+        };
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind loopback upstream");
+        let upstream_addr = listener.local_addr().unwrap();
+        let upstream_app = Router::new()
+            .route("/v1/chat/completions", post(upstream.clone()))
+            .route("/v1/messages", post(upstream.clone()))
+            .route("/v1/responses", post(upstream));
+        let upstream_handle = tokio::spawn(async move {
+            axum::serve(listener, upstream_app).await.unwrap();
+        });
+
+        let db = Arc::new(Database::memory().unwrap());
+        let mut config = db.get_proxy_config_for_app("codex").await.unwrap();
+        config.auto_failover_enabled = false;
+        db.update_proxy_config_for_app(config).await.unwrap();
+
+        let save_provider = |id: &str, api_format: Option<&str>| {
+            let mut settings = json!({
+                "base_url": format!("http://{upstream_addr}/v1"),
+                "auth": {"OPENAI_API_KEY": "test-key"}
+            });
+            if let Some(fmt) = api_format {
+                settings["api_format"] = json!(fmt);
+            }
+            let mut provider = Provider::with_id(id.to_string(), id.to_string(), settings, None);
+            provider.meta = api_format.map(|fmt| ProviderMeta {
+                api_format: Some(fmt.to_string()),
+                ..Default::default()
+            });
+            db.save_provider("codex", &provider).unwrap();
+        };
+        save_provider("chat-provider", Some("openai_chat"));
+        save_provider("anthropic-provider", Some("anthropic"));
+        save_provider("native-provider", Some("responses"));
+
+        let proxy = ProxyServer::new(
+            ProxyConfig {
+                listen_port: 0,
+                enable_logging: false,
+                ..ProxyConfig::default()
+            },
+            db.clone(),
+            None,
+        );
+        let proxy_info = proxy.start().await.unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap();
+
+        let sample_tools = json!([
+            {
+                "type": "function",
+                "name": "exec_command",
+                "description": "Execute command",
+                "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}
+            },
+            {
+                "type": "namespace",
+                "name": "docs",
+                "description": "Docs tools",
+                "tools": [{
+                    "type": "function",
+                    "name": "search",
+                    "description": "Search docs",
+                    "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}
+                }]
+            }
+        ]);
+        let normal_body = |model: &str, session_key: &str| {
+            json!({
+                "model": model,
+                "prompt_cache_key": session_key,
+                "tools": sample_tools,
+                "tool_choice": "auto",
+                "parallel_tool_calls": true,
+                "input": [{"type": "message", "role": "user", "content": "Run a check."}]
+            })
+        };
+        let compact_body = |model: &str, session_key: &str| {
+            json!({
+                "model": model,
+                "prompt_cache_key": session_key,
+                "tools": [],
+                "parallel_tool_calls": false,
+                "input": [
+                    {"type": "message", "role": "user", "content": "Run a check."},
+                    {"type": "message", "role": "user", "content": "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary."}
+                ]
+            })
+        };
+        let post_codex = |body: Value| {
+            let client = client.clone();
+            let port = proxy_info.port;
+            async move {
+                client
+                    .post(format!("http://127.0.0.1:{port}/v1/responses"))
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // 1. Chat bridge: normal -> local compaction restores exact tools & parallel_tool_calls
+        db.set_current_provider("codex", "chat-provider").unwrap();
+        captured.lock().await.clear();
+        assert!(post_codex(normal_body("qwen4-max", "sess-chat-1"))
+            .await
+            .status()
+            .is_success());
+        assert!(post_codex(compact_body("qwen4-max", "sess-chat-1"))
+            .await
+            .status()
+            .is_success());
+        {
+            let reqs = captured.lock().await;
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(reqs[0].0, "/v1/chat/completions");
+            assert_eq!(reqs[1].0, "/v1/chat/completions");
+            assert_eq!(reqs[1].1["tools"], reqs[0].1["tools"]);
+            assert_eq!(reqs[1].1["parallel_tool_calls"], true);
+            assert_eq!(reqs[1].1["tool_choice"], "none");
+        }
+
+        // 2. Chat bridge 400 retry without tool_choice when upstream rejects tool_choice="none"
+        reject_tool_choice_none.store(true, std::sync::atomic::Ordering::Relaxed);
+        captured.lock().await.clear();
+        let retry_resp = post_codex(compact_body("qwen4-max", "sess-chat-1")).await;
+        assert!(retry_resp.status().is_success());
+        {
+            let reqs = captured.lock().await;
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(reqs[0].1["tool_choice"], "none");
+            assert!(reqs[1].1.get("tool_choice").is_none());
+            assert_eq!(reqs[1].1["parallel_tool_calls"], true);
+            assert_eq!(reqs[1].1["tools"], reqs[0].1["tools"]);
+        }
+        reject_tool_choice_none.store(false, std::sync::atomic::Ordering::Relaxed);
+
+        // 3. Anthropic bridge: normal -> local compaction restores exact tools & omits disable_parallel_tool_use
+        db.set_current_provider("codex", "anthropic-provider")
+            .unwrap();
+        captured.lock().await.clear();
+        assert!(post_codex(normal_body("claude-sonnet-4-5", "sess-anth-1"))
+            .await
+            .status()
+            .is_success());
+        assert!(post_codex(compact_body("claude-sonnet-4-5", "sess-anth-1"))
+            .await
+            .status()
+            .is_success());
+        {
+            let reqs = captured.lock().await;
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(reqs[0].0, "/v1/messages");
+            assert_eq!(reqs[1].0, "/v1/messages");
+            assert_eq!(reqs[1].1["tools"], reqs[0].1["tools"]);
+            assert_eq!(reqs[1].1["tool_choice"], json!({"type": "none"}));
+            assert!(reqs[1].1["tool_choice"]
+                .get("disable_parallel_tool_use")
+                .is_none());
+        }
+
+        // 4. Third-party native Responses: normal -> local compaction restores exact tools & parallel_tool_calls
+        db.set_current_provider("codex", "native-provider").unwrap();
+        captured.lock().await.clear();
+        assert!(post_codex(normal_body("qwen3.8-max", "sess-native-1"))
+            .await
+            .status()
+            .is_success());
+        assert!(post_codex(compact_body("qwen3.8-max", "sess-native-1"))
+            .await
+            .status()
+            .is_success());
+        {
+            let reqs = captured.lock().await;
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(reqs[0].0, "/v1/responses");
+            assert_eq!(reqs[1].0, "/v1/responses");
+            assert_eq!(reqs[1].1["tools"], reqs[0].1["tools"]);
+            assert_eq!(reqs[1].1["parallel_tool_calls"], true);
+            assert_eq!(reqs[1].1["tool_choice"], "none");
+        }
+
+        // 5. OpenAI GPT Responses relay: does NOT restore tools onto local compaction
+        captured.lock().await.clear();
+        assert!(post_codex(normal_body("gpt-5.6-sol", "sess-gpt-1"))
+            .await
+            .status()
+            .is_success());
+        assert!(post_codex(compact_body("gpt-5.6-sol", "sess-gpt-1"))
+            .await
+            .status()
+            .is_success());
+        {
+            let reqs = captured.lock().await;
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(reqs[1].1["tools"], json!([]));
+        }
+
+        proxy.stop().await.unwrap();
+        upstream_handle.abort();
+    }
+
     /// A base URL pasted as a complete endpoint with the full-URL switch left off
     /// must derive the sibling standalone endpoint instead of having the
     /// standalone path appended to it.

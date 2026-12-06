@@ -146,7 +146,7 @@ fn apply_request_transforms(
     body: &mut Value,
     context: &mut TransformContext,
 ) -> Result<(), ProxyError> {
-    if context.dialect == ResponsesDialect::ThirdPartyStandard {
+    if context.dialect != ResponsesDialect::OpenAiPrivateContract {
         crate::proxy::handler_context::prepare_codex_local_compaction_request(body);
     }
 

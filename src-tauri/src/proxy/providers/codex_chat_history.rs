@@ -8,6 +8,13 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 const MAX_CACHED_RESPONSES: usize = 512;
+const MAX_CACHED_TOOL_PROFILES: usize = 256;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CachedCodexToolProfile {
+    pub tools: Vec<Value>,
+    pub parallel_tool_calls: Option<bool>,
+}
 
 #[derive(Debug, Clone, Default)]
 struct CachedResponse {
@@ -20,6 +27,8 @@ struct CodexChatHistoryInner {
     responses: HashMap<String, CachedResponse>,
     response_order: VecDeque<String>,
     call_index: HashMap<String, VecDeque<String>>,
+    tool_profiles: HashMap<String, CachedCodexToolProfile>,
+    tool_profile_order: VecDeque<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -203,6 +212,35 @@ impl CodexChatHistoryStore {
         let fallback = inner.unique_fallback_calls(requested_call_ids, previous.as_ref());
         CachedLookup { previous, fallback }
     }
+
+    /// Cache the latest non-empty `tools` and `parallel_tool_calls` for a Codex session
+    /// so local compaction turns (which strip `tools` to `[]`) can restore the exact
+    /// tool prefix and preserve upstream KV/prefix cache.
+    pub async fn record_session_tools(
+        &self,
+        key: &str,
+        tools: Vec<Value>,
+        parallel_tool_calls: Option<bool>,
+    ) {
+        if key.is_empty() || tools.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.write().await;
+        inner.insert_tool_profile(
+            key,
+            CachedCodexToolProfile {
+                tools,
+                parallel_tool_calls,
+            },
+        );
+    }
+
+    pub async fn cached_session_tools(&self, key: &str) -> Option<CachedCodexToolProfile> {
+        if key.is_empty() {
+            return None;
+        }
+        self.inner.read().await.tool_profiles.get(key).cloned()
+    }
 }
 
 impl CodexChatHistoryInner {
@@ -237,6 +275,18 @@ impl CodexChatHistoryInner {
             };
             self.responses.remove(&response_id);
             self.remove_response_from_call_index(&response_id);
+        }
+    }
+
+    fn insert_tool_profile(&mut self, key: &str, profile: CachedCodexToolProfile) {
+        self.tool_profile_order.retain(|existing| existing != key);
+        self.tool_profile_order.push_back(key.to_string());
+        self.tool_profiles.insert(key.to_string(), profile);
+        while self.tool_profile_order.len() > MAX_CACHED_TOOL_PROFILES {
+            let Some(oldest) = self.tool_profile_order.pop_front() else {
+                break;
+            };
+            self.tool_profiles.remove(&oldest);
         }
     }
 
@@ -859,5 +909,57 @@ mod tests {
 
         assert_eq!(history.enrich_request(&mut request).await, 1);
         assert_eq!(request["input"][0]["reasoning_content"], "Need a file.");
+    }
+
+    #[tokio::test]
+    async fn session_tools_cache_records_updates_ignores_empty_and_evicts_oldest() {
+        let history = CodexChatHistoryStore::default();
+        let shell_tool = json!({"type": "function", "name": "shell"});
+        let grep_tool = json!({"type": "function", "name": "grep"});
+
+        // Empty key or empty tools are ignored.
+        history
+            .record_session_tools("", vec![shell_tool.clone()], Some(true))
+            .await;
+        history
+            .record_session_tools("sess_1", Vec::new(), Some(false))
+            .await;
+        assert!(history.cached_session_tools("").await.is_none());
+        assert!(history.cached_session_tools("sess_1").await.is_none());
+
+        // Record and overwrite update.
+        history
+            .record_session_tools("sess_1", vec![shell_tool.clone()], Some(true))
+            .await;
+        assert_eq!(
+            history.cached_session_tools("sess_1").await,
+            Some(CachedCodexToolProfile {
+                tools: vec![shell_tool.clone()],
+                parallel_tool_calls: Some(true),
+            })
+        );
+
+        history
+            .record_session_tools("sess_1", vec![grep_tool.clone()], Some(false))
+            .await;
+        assert_eq!(
+            history.cached_session_tools("sess_1").await,
+            Some(CachedCodexToolProfile {
+                tools: vec![grep_tool.clone()],
+                parallel_tool_calls: Some(false),
+            })
+        );
+
+        // Bounded eviction keeps only the newest MAX_CACHED_TOOL_PROFILES entries.
+        for idx in 0..MAX_CACHED_TOOL_PROFILES {
+            history
+                .record_session_tools(&format!("evict_{idx}"), vec![shell_tool.clone()], None)
+                .await;
+        }
+        assert!(history.cached_session_tools("sess_1").await.is_none());
+        assert!(history
+            .cached_session_tools(&format!("evict_{}", MAX_CACHED_TOOL_PROFILES - 1))
+            .await
+            .is_some());
     }
 }
