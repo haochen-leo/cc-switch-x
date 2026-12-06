@@ -1900,6 +1900,53 @@ mod tests {
     }
 
     #[test]
+    fn test_compaction_handoff_followed_by_signed_assistant_turn_does_not_merge_or_flip_role() {
+        let signed = encode_anthropic_thinking_block(&json!({
+            "type": "thinking",
+            "thinking": "Planning next check.",
+            "signature": "sig_123"
+        }))
+        .unwrap();
+        let input = json!({
+            "model": "claude-opus-4-6",
+            "max_output_tokens": 8192,
+            "reasoning": {"effort": "high"},
+            "input": [
+                {"role": "user", "content": "Finish the task."},
+                {"role": "user", "content": codex_local_handoff_text("Continue from checkpoint.")},
+                {"type": "reasoning", "encrypted_content": signed},
+                {"role": "assistant", "content": "Working."},
+                {"type": "function_call", "call_id": "call_1", "name": "exec", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "ok"}
+            ]
+        });
+
+        let result = responses_request_to_anthropic(input, 8192).unwrap();
+        let messages = result["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0]["role"], "user");
+        let user_texts: Vec<_> = messages[0]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect();
+        assert!(user_texts
+            .iter()
+            .any(|text| text.contains("<conversation-checkpoint>")));
+        assert_eq!(messages[1]["role"], "assistant");
+        let assistant_blocks = messages[1]["content"].as_array().unwrap();
+        assert_eq!(assistant_blocks[0]["type"], "thinking");
+        assert!(assistant_blocks.iter().all(|block| {
+            !block["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("<conversation-checkpoint>"))
+        }));
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(result["thinking"]["type"], "adaptive");
+    }
+
+    #[test]
     fn test_prepared_request_preserves_codex_local_compaction_handoff() {
         let handoff = codex_local_handoff_text("The user has sent a new message: continue.");
         let input = json!({

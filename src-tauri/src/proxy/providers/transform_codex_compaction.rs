@@ -4,12 +4,16 @@
 //! user message. Third-party upstreams then see the summary as fresh user input.
 //! Codex also stores marked runtime context such as subagent notifications as
 //! user messages. This normalizer marks them as historical context and restores
-//! earlier messages to assistant output. The final message stays user input so
-//! continuing after compaction or a notification does not become assistant prefill.
+//! context followed by a subsequent user turn to assistant output. Items at the
+//! tail or followed by an assistant/tool turn stay user input so continuing
+//! after compaction or a notification neither becomes assistant prefill nor
+//! flips roles on later turns.
 
 use serde_json::Value;
 
 pub(crate) const CODEX_LOCAL_COMPACTION_HANDOFF_PREFIX: &str = "Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:";
+const CODEX_CHECKPOINT_OPEN_TAG: &str = "<conversation-checkpoint>";
+const CODEX_CHECKPOINT_CLOSE_TAG: &str = "</conversation-checkpoint>";
 const CODEX_SUBAGENT_NOTIFICATION_OPEN_TAG: &str = "<subagent_notification>";
 const CODEX_SUBAGENT_NOTIFICATION_CLOSE_TAG: &str = "</subagent_notification>";
 const CODEX_TURN_ABORTED_OPEN_TAG: &str = "<turn_aborted>";
@@ -26,26 +30,40 @@ fn normalize_input(input: &mut Value) -> usize {
     match input {
         Value::String(text) => normalize_text(text) as usize,
         Value::Array(items) => {
-            // 桥接时可能丢弃尾部 reasoning 等元数据；按最后一条对话消息判断，
-            // 避免转换后又以 assistant prefill 结尾。
-            let last_message = items.iter().rposition(|item| {
-                matches!(
-                    item.get("type").and_then(Value::as_str),
-                    None | Some("message" | "input_text")
-                ) && !matches!(
-                    item.get("role").and_then(Value::as_str),
-                    Some("system" | "developer")
-                )
-            });
+            // 仅当后续紧邻实质用户对话项时才转成 assistant，避免压缩/通知后紧跟
+            // assistant/工具回合时在第 2 轮发生角色倒翻，破坏缓存或污染 assistant 轮。
+            let as_assistant: Vec<bool> = (0..items.len())
+                .map(|index| next_dialogue_item_is_user(items, index))
+                .collect();
             items
                 .iter_mut()
-                .enumerate()
-                .map(|(index, item)| normalize_item(item, Some(index) != last_message))
+                .zip(as_assistant)
+                .map(|(item, promote)| normalize_item(item, promote))
                 .sum()
         }
         Value::Object(_) => normalize_item(input, false),
         _ => 0,
     }
+}
+
+fn next_dialogue_item_is_user(items: &[Value], index: usize) -> bool {
+    for item in &items[index + 1..] {
+        let role = item.get("role").and_then(Value::as_str);
+        let item_type = item.get("type").and_then(Value::as_str);
+        if matches!(role, Some("system" | "developer"))
+            || matches!(item_type, Some("reasoning" | "additional_tools"))
+        {
+            continue;
+        }
+        return match item_type {
+            None
+            | Some("message" | "input_text" | "input_image" | "input_file" | "input_audio") => {
+                !matches!(role, Some("assistant" | "tool"))
+            }
+            _ => false,
+        };
+    }
+    false
 }
 
 fn normalize_item(item: &mut Value, as_assistant: bool) -> usize {
@@ -154,6 +172,13 @@ fn normalized_context_text(text: &str) -> Option<String> {
     let summary = trimmed[CODEX_LOCAL_COMPACTION_HANDOFF_PREFIX.len()..].trim();
     if summary.is_empty() {
         return None;
+    }
+    if has_marked_context(
+        summary,
+        CODEX_CHECKPOINT_OPEN_TAG,
+        CODEX_CHECKPOINT_CLOSE_TAG,
+    ) {
+        return Some(summary.to_string());
     }
 
     Some(format!(
@@ -340,5 +365,70 @@ mod tests {
 
         assert_eq!(normalize_codex_user_role_context_messages(&mut body), 0);
         assert_eq!(body, original);
+    }
+
+    #[test]
+    fn keeps_context_as_user_when_followed_by_assistant_or_tool_turn() {
+        let mut assistant_turn = json!({
+            "input": [
+                {"role": "user", "content": "Finish the task."},
+                {"role": "user", "content": handoff_text("Continue the task.")},
+                {"type": "reasoning", "summary": []},
+                {"role": "assistant", "content": "Working."},
+                {"type": "function_call", "call_id": "call_1", "name": "exec", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "ok"}
+            ]
+        });
+        assert_eq!(
+            normalize_codex_user_role_context_messages(&mut assistant_turn),
+            1
+        );
+        assert_eq!(assistant_turn["input"][1]["role"], "user");
+        assert_eq!(
+            assistant_turn["input"][1]["content"][0]["type"],
+            "input_text"
+        );
+        let snapshot = assistant_turn.clone();
+        assert_eq!(
+            normalize_codex_user_role_context_messages(&mut assistant_turn),
+            0
+        );
+        assert_eq!(assistant_turn, snapshot);
+
+        let mut tool_turn = json!({
+            "input": [
+                {"role": "user", "content": "Finish the task."},
+                {"role": "user", "content": handoff_text("Continue the task.")},
+                {"type": "function_call", "call_id": "call_1", "name": "exec", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "ok"}
+            ]
+        });
+        assert_eq!(
+            normalize_codex_user_role_context_messages(&mut tool_turn),
+            1
+        );
+        assert_eq!(tool_turn["input"][1]["role"], "user");
+        assert_eq!(tool_turn["input"][1]["content"][0]["type"], "input_text");
+    }
+
+    #[test]
+    fn does_not_double_wrap_existing_conversation_checkpoint() {
+        let existing = "<conversation-checkpoint>\n<summary>\nAlready wrapped.\n</summary>\n</conversation-checkpoint>";
+        let mut body = json!({
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{
+                    "type": "input_text",
+                    "text": handoff_text(existing)
+                }]
+            }]
+        });
+
+        assert_eq!(normalize_codex_user_role_context_messages(&mut body), 1);
+        let text = body["input"][0]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(text, existing);
+        assert_eq!(text.matches("<conversation-checkpoint>").count(), 1);
+        assert_eq!(text.matches("</conversation-checkpoint>").count(), 1);
     }
 }
