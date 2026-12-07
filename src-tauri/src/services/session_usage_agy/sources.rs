@@ -27,7 +27,7 @@ pub(super) fn transcript_files_in_roots(roots: &[PathBuf]) -> Vec<(String, PathB
         let Ok(canonical) = root.canonicalize() else {
             continue;
         };
-        for entry in fs::read_dir(&root).into_iter().flatten().flatten() {
+        for entry in fs::read_dir(root).into_iter().flatten().flatten() {
             let id = entry.file_name().to_string_lossy().into_owned();
             let path = entry
                 .path()

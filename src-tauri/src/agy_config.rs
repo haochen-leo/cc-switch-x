@@ -261,9 +261,8 @@ pub fn resolve_binary() -> Option<PathBuf> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            return path
-                .metadata()
-                .is_ok_and(|m| m.permissions().mode() & 0o111 != 0);
+            path.metadata()
+                .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
         }
         #[cfg(not(unix))]
         {
