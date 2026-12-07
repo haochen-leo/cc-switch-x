@@ -156,7 +156,6 @@ export function RectifierConfigPanel() {
     enabled: false,
     thinkingOptimizer: true,
     cacheInjection: true,
-    codexUserRoleContextNormalization: true,
   });
   const [isLoading, setIsLoading] = useState(true);
 
@@ -221,34 +220,6 @@ export function RectifierConfigPanel() {
 
   return (
     <div className="space-y-6">
-      <div className="border-t pt-6 mt-6 space-y-4">
-        <h4 className="text-sm font-medium text-muted-foreground">
-          {t("settings.advanced.rectifier.codexGroup")}
-        </h4>
-        <div className="flex items-center justify-between pl-4">
-          <div className="space-y-0.5">
-            <Label>
-              {t(
-                "settings.advanced.rectifier.codexUserRoleContextNormalization",
-              )}
-            </Label>
-            <p className="text-xs text-muted-foreground">
-              {t(
-                "settings.advanced.rectifier.codexUserRoleContextNormalizationDescription",
-              )}
-            </p>
-          </div>
-          <Switch
-            checked={optimizerConfig.codexUserRoleContextNormalization}
-            onCheckedChange={(checked) =>
-              handleOptimizerChange({
-                codexUserRoleContextNormalization: checked,
-              })
-            }
-          />
-        </div>
-      </div>
-
       <div className="border-t pt-6 mt-6 space-y-4">
         <div className="space-y-1">
           <h4 className="text-sm font-medium text-muted-foreground">
