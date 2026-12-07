@@ -48,7 +48,9 @@ fn openai_stream_usage_event_filter(data: &str) -> bool {
 }
 
 pub fn codex_stream_usage_event_filter(data: &str) -> bool {
-    data.contains("\"response.completed\"") || data.contains("\"usage\"")
+    data.contains("\"response.completed\"")
+        || data.contains("\"response.incomplete\"")
+        || data.contains("\"usage\"")
 }
 
 #[cfg(test)]
@@ -69,6 +71,22 @@ mod tests {
         assert!(!codex_stream_usage_event_filter(
             r#"{"type":"response.in_progress"}"#
         ));
+    }
+    #[test]
+    fn review_incomplete_model_and_usage_are_collected() {
+        let event = serde_json::json!({"type":"response.incomplete", "response":{"model":"actual-model", "usage":{"input_tokens":12,"output_tokens":3}}});
+        assert!(codex_stream_usage_event_filter(&event.to_string()));
+        let usage = super::TokenUsage::from_codex_stream_events_auto(&[event.clone()]).unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (12, 3));
+        assert_eq!(
+            super::codex_auto_model_extractor(&[event], "fallback"),
+            "actual-model"
+        );
+        let missing_usage = serde_json::json!({"type":"response.incomplete","response":{"model":"incomplete-model"}});
+        assert_eq!(
+            super::codex_auto_model_extractor(&[missing_usage], "fallback"),
+            "incomplete-model"
+        );
     }
 }
 
@@ -122,7 +140,10 @@ fn codex_auto_model_extractor(events: &[Value], fallback_model: &str) -> String 
     events
         .iter()
         .find_map(|e| {
-            if e.get("type")?.as_str()? == "response.completed" {
+            if matches!(
+                e.get("type")?.as_str()?,
+                "response.completed" | "response.incomplete"
+            ) {
                 e.get("response")?
                     .get("model")?
                     .as_str()

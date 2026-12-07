@@ -27,6 +27,24 @@ pub fn rectify_anthropic_tool_use_ids(body: &mut Value) -> ToolUseIdRectifyResul
     let mut used: HashSet<String> = HashSet::new();
     let mut counter: usize = 0;
 
+    // Reserve valid identities before sanitizing invalid ones, so an earlier
+    // `a.b` cannot claim `a_b` and force a later valid ID to change.
+    for block in messages
+        .iter()
+        .filter_map(|message| message.get("content").and_then(Value::as_array))
+        .flatten()
+    {
+        let id = match block.get("type").and_then(Value::as_str) {
+            Some("tool_use") => block.get("id"),
+            Some("tool_result") => block.get("tool_use_id"),
+            _ => None,
+        };
+        if let Some(id) = id.and_then(Value::as_str).filter(|id| is_valid_id(id)) {
+            used.insert(id.to_string());
+            id_map.insert(id.to_string(), id.to_string());
+        }
+    }
+
     // Pass 1: 处理 tool_use.id
     for msg in messages.iter_mut() {
         let Some(content) = msg.get_mut("content").and_then(|c| c.as_array_mut()) else {
@@ -154,6 +172,24 @@ fn make_unique_id(original: &str, used: &mut HashSet<String>, counter: &mut usiz
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn review_invalid_ids_cannot_displace_valid_identities() {
+        let mut body = json!({"messages":[
+            {"role":"assistant","content":[
+                {"type":"tool_use","id":"a.b"},
+                {"type":"tool_use","id":"a_b"}]},
+            {"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"a.b"},
+                {"type":"tool_result","tool_use_id":"a_b"}]}]});
+        rectify_anthropic_tool_use_ids(&mut body);
+        let calls = &body["messages"][0]["content"];
+        let results = &body["messages"][1]["content"];
+        assert_eq!(calls[1]["id"], "a_b");
+        assert_ne!(calls[0]["id"], calls[1]["id"]);
+        assert_eq!(results[0]["tool_use_id"], calls[0]["id"]);
+        assert_eq!(results[1]["tool_use_id"], "a_b");
+    }
 
     #[test]
     fn rectifies_invalid_ids() {

@@ -122,7 +122,14 @@ impl AnthropicToResponsesState {
     fn merge_usage(&mut self, usage: &Value) {
         if let Some(obj) = usage.as_object() {
             for (key, value) in obj {
-                if value.is_null() {
+                if value.is_null()
+                    || (value.as_u64() == Some(0)
+                        && self
+                            .anthropic_usage
+                            .get(key)
+                            .and_then(Value::as_u64)
+                            .is_some_and(|n| n > 0))
+                {
                     continue;
                 }
                 self.anthropic_usage.insert(key.clone(), value.clone());
@@ -144,7 +151,11 @@ impl AnthropicToResponsesState {
 
     fn handle_message_start(&mut self, data: &Value) -> Vec<Bytes> {
         if let Some(message) = data.get("message") {
-            if let Some(id) = message.get("id").and_then(|v| v.as_str()) {
+            if let Some(id) = message
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|id| !id.trim().is_empty())
+            {
                 self.response_id = if id.starts_with("resp_") {
                     id.to_string()
                 } else {
@@ -177,6 +188,13 @@ impl AnthropicToResponsesState {
                 let item_id = format!("{}_msg_{output_index}", self.response_id);
                 events.push(sse::message_item_added(output_index, &item_id));
                 events.push(sse::message_content_part_added(output_index, &item_id));
+                if let Some(text) = block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    events.push(sse::output_text_delta(output_index, &item_id, text));
+                }
                 self.blocks.insert(
                     index,
                     BlockState {
@@ -243,6 +261,19 @@ impl AnthropicToResponsesState {
                 let has_visible_summary = block_type == "thinking";
                 if has_visible_summary {
                     events.push(sse::reasoning_summary_part_added(output_index, &item_id));
+                }
+                if has_visible_summary {
+                    if let Some(text) = block
+                        .get("thinking")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        events.push(sse::reasoning_summary_text_delta(
+                            output_index,
+                            &item_id,
+                            text,
+                        ));
+                    }
                 }
                 self.blocks.insert(
                     index,
@@ -317,7 +348,14 @@ impl AnthropicToResponsesState {
             }
             "signature_delta" => {
                 if let Some(signature) = delta.get("signature").and_then(Value::as_str) {
-                    block.source_block["signature"] = json!(signature);
+                    let mut accumulated = block
+                        .source_block
+                        .get("signature")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    accumulated.push_str(signature);
+                    block.source_block["signature"] = json!(accumulated);
                 }
                 Vec::new()
             }
@@ -742,6 +780,9 @@ pub(crate) fn create_responses_sse_stream_from_anthropic_with_context<
             }
         }
 
+        if !utf8_remainder.is_empty() {
+            buffer.push_str(&String::from_utf8_lossy(&utf8_remainder));
+        }
         // Process a final event even when the upstream omitted the trailing blank
         // line. This is common with buffering reverse proxies and must not discard
         // the last delta or terminal message_stop.
@@ -942,7 +983,7 @@ mod tests {
         );
         let merged = run(input).await;
         assert!(merged.contains("\"delta\":\"partial\""));
-        assert!(merged.contains("event: response.completed"));
+        assert!(merged.contains("event: response.incomplete"));
         // The top-level response is incomplete (message output items keep their own
         // "completed" status, but the response status must not be "completed").
         assert!(merged.contains("\"status\":\"incomplete\""));
@@ -1363,5 +1404,38 @@ mod tests {
         let merged = run(input).await;
         assert!(merged.contains("event: response.failed"));
         assert!(merged.contains("boom"));
+    }
+
+    #[test]
+    fn review_usage_signature_and_initial_text_survive_streaming() {
+        let mut state = AnthropicToResponsesState::default();
+        state.handle_message_start(
+            &json!({"message":{"id":"", "usage":{"input_tokens":10,"cache_read_input_tokens":7}}}),
+        );
+        assert_eq!(state.response_id, "resp_ccswitch");
+        state.merge_usage(&json!({"input_tokens":0,"cache_read_input_tokens":0,"output_tokens":5}));
+        assert_eq!(state.anthropic_usage["input_tokens"], 10);
+        assert_eq!(state.anthropic_usage["cache_read_input_tokens"], 7);
+        let events = state.handle_content_block_start(&json!({"index":0,"content_block":{"type":"thinking","thinking":"先思考","signature":"a"}}));
+        assert!(events.iter().any(|b| std::str::from_utf8(b)
+            .unwrap()
+            .contains("reasoning_summary_text.delta")));
+        for signature in ["b", "c", ""] {
+            state.handle_content_block_delta(
+                &json!({"index":0,"delta":{"type":"signature_delta","signature":signature}}),
+            );
+        }
+        assert_eq!(state.blocks[&0].source_block["signature"], "abc");
+        let events = state.handle_content_block_start(
+            &json!({"index":1,"content_block":{"type":"text","text":"答案"}}),
+        );
+        assert!(events.iter().any(|b| std::str::from_utf8(b)
+            .unwrap()
+            .contains("output_text.delta")));
+        state.stop_reason = Some("max_tokens".into());
+        let terminal = state.finalize();
+        assert!(std::str::from_utf8(terminal.last().unwrap())
+            .unwrap()
+            .starts_with("event: response.incomplete\n"));
     }
 }

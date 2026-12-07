@@ -547,7 +547,7 @@ pub(crate) fn create_usage_collector(
         start_time,
         parser_config.stream_event_filter,
         move |events, first_token_ms| {
-            if let Some(usage) = stream_parser(&events) {
+            if let Some(usage) = stream_parser(&events).filter(TokenUsage::has_billable_tokens) {
                 let model = model_extractor(&events, &fallback_model);
                 let latency_ms = start_time.elapsed().as_millis() as u64;
 
@@ -575,31 +575,6 @@ pub(crate) fn create_usage_collector(
                     .await;
                 });
             } else {
-                let model = model_extractor(&events, &fallback_model);
-                let latency_ms = start_time.elapsed().as_millis() as u64;
-                let state = state.clone();
-                let provider_id = provider_id.clone();
-                let session_id = session_id.clone();
-                let request_model = request_model.clone();
-                let outbound_model = fallback_model.clone();
-
-                tokio::spawn(async move {
-                    log_usage_internal(
-                        &state,
-                        &provider_id,
-                        app_type_str,
-                        &model,
-                        &request_model,
-                        &outbound_model,
-                        TokenUsage::default(),
-                        latency_ms,
-                        first_token_ms,
-                        true, // is_streaming
-                        status_code,
-                        Some(session_id),
-                    )
-                    .await;
-                });
                 log::debug!("[{tag}] 流式响应缺少 usage 统计，跳过消费记录");
             }
         },
@@ -1453,5 +1428,49 @@ mod tests {
             Decimal::from_str("1.5").unwrap()
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn review_native_stream_missing_or_zero_usage_does_not_insert_log_rows() {
+        let db = Arc::new(Database::memory().unwrap());
+        let p = crate::provider::Provider::with_id(
+            "review-provider".into(),
+            "review".into(),
+            serde_json::json!({"base_url":"https://third.example/v1"}),
+            None,
+        );
+        db.save_provider("codex", &p).unwrap();
+        db.set_current_provider("codex", &p.id).unwrap();
+        let state = build_state(db.clone());
+        let ctx = RequestContext::new(
+            &state,
+            &serde_json::json!({"model":"qwen"}),
+            &HeaderMap::new(),
+            crate::app_config::AppType::Codex,
+            "Codex",
+            "codex",
+        )
+        .await
+        .unwrap();
+        for event in [
+            serde_json::json!({"type":"response.completed","response":{"model":"qwen"}}),
+            serde_json::json!({"type":"response.completed","response":{"usage":{"input_tokens":0,"output_tokens":0}}}),
+        ] {
+            let collector = create_usage_collector(
+                &ctx,
+                &state,
+                200,
+                &super::super::handler_config::CODEX_PARSER_CONFIG,
+            )
+            .unwrap();
+            collector.push(event).await;
+            collector.finish().await;
+        }
+        tokio::task::yield_now().await;
+        let conn = db.conn.lock().unwrap();
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM proxy_request_logs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 }

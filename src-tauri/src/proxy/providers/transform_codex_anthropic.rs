@@ -441,6 +441,7 @@ pub(crate) fn responses_request_to_anthropic_prepared(
         AnthropicThinkingPolicy::Strict => trailing_turn_supports_thinking(&messages),
     };
     result["messages"] = json!(messages);
+    crate::proxy::tool_use_id_rectifier::rectify_anthropic_tool_use_ids(&mut result);
 
     let reasoning_effort = body
         .pointer("/reasoning/effort")
@@ -485,12 +486,28 @@ pub(crate) fn responses_request_to_anthropic_prepared(
     } else if explicitly_disabled {
         result["thinking"] = json!({ "type": "disabled" });
     } else if let Some(effort) = requested_effort {
-        thinking_enabled = true;
-        result["output_config"] = json!({ "effort": effort });
+        if thinking_policy == AnthropicThinkingPolicy::Strict {
+            // Legacy official models require a budget. Lenient gateways deliberately
+            // use the effort-only contract introduced in 6ad36c264.
+            let budget = match effort {
+                "low" => 2048,
+                "medium" => 8192,
+                "high" => 16384,
+                _ => 24576,
+            };
+            let budget = budget.min(max_tokens / 2);
+            if budget >= 1024 {
+                thinking_enabled = true;
+                result["thinking"] = json!({"type":"enabled", "budget_tokens":budget});
+            }
+        } else {
+            thinking_enabled = true;
+            result["output_config"] = json!({ "effort": effort });
+        }
     }
     result["max_tokens"] = json!(max_tokens);
 
-    if thinking_enabled && !adaptive_model {
+    if thinking_enabled && !adaptive_model && thinking_policy == AnthropicThinkingPolicy::Lenient {
         result["thinking"] = json!({
             "type": "enabled"
         });
@@ -878,7 +895,7 @@ fn tool_result_content_from_responses_item(item: &Value) -> ToolResultContent {
                         if let Some(text) = part.get("text").and_then(Value::as_str) {
                             if text == TOOL_RESULT_ERROR_MARKER {
                                 is_error = true;
-                            } else {
+                            } else if is_meaningful_text(text) {
                                 content.push(json!({"type":"text","text":text}));
                             }
                         }
@@ -989,7 +1006,7 @@ fn append_sanitized_tool_result_value(
         Value::String(text) => {
             if text == TOOL_RESULT_ERROR_MARKER {
                 *is_error = true;
-            } else if !text.is_empty() {
+            } else if is_meaningful_text(text) {
                 content.push(json!({"type":"text","text":text}));
             }
         }
@@ -1000,7 +1017,7 @@ fn append_sanitized_tool_result_value(
                         if let Some(text) = part.get("text").and_then(Value::as_str) {
                             if text == TOOL_RESULT_ERROR_MARKER {
                                 *is_error = true;
-                            } else {
+                            } else if is_meaningful_text(text) {
                                 content.push(json!({"type":"text","text":text}));
                             }
                         }
@@ -1021,7 +1038,7 @@ fn append_sanitized_tool_result_value(
             if let Some(text) = object.get("text").and_then(Value::as_str) {
                 if text == TOOL_RESULT_ERROR_MARKER {
                     *is_error = true;
-                } else {
+                } else if is_meaningful_text(text) {
                     content.push(json!({"type":"text","text":text}));
                 }
             }
@@ -1643,7 +1660,11 @@ pub fn anthropic_sse_to_message_value(body: &str) -> Result<Value, ProxyError> {
                         }
                         "signature_delta" => {
                             if let Some(sig) = delta.get("signature").and_then(|t| t.as_str()) {
-                                blocks.entry(index).or_insert(json!({}))["signature"] = json!(sig);
+                                append_str_field(
+                                    blocks.entry(index).or_insert(json!({})),
+                                    "signature",
+                                    sig,
+                                );
                             }
                         }
                         "input_json_delta" => {
@@ -1659,9 +1680,9 @@ pub fn anthropic_sse_to_message_value(body: &str) -> Result<Value, ProxyError> {
             }
             "content_block_stop" => {
                 if let Some(index) = value.get("index").and_then(|v| v.as_u64()) {
-                    if let Some(accum) = json_accum.get(&index) {
+                    if let Some(accum) = json_accum.remove(&index) {
                         if !accum.trim().is_empty() {
-                            let parsed = serde_json::from_str::<Value>(accum)
+                            let parsed = serde_json::from_str::<Value>(&accum)
                                 .ok()
                                 .filter(Value::is_object)
                                 .unwrap_or_else(|| json!({}));
@@ -1739,6 +1760,23 @@ pub fn anthropic_sse_to_message_value(body: &str) -> Result<Value, ProxyError> {
         // Preserve partial content but make the truncation visible to Codex instead
         // of returning a normal completed response.
         stop_reason = Some("max_tokens".to_string());
+    }
+
+    // Match the live bridge: an open tool block is truncated even if a gateway
+    // prematurely sent message_stop. Preserve complete accumulated JSON at EOF.
+    for (index, accum) in json_accum {
+        if let Some(block) = blocks
+            .get_mut(&index)
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+        {
+            stop_reason = Some("max_tokens".to_string());
+            if !accum.trim().is_empty() {
+                block["input"] = serde_json::from_str::<Value>(&accum)
+                    .ok()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+            }
+        }
     }
 
     // Merge in the content blocks (ordered by index), stop_reason, and the
@@ -2597,7 +2635,12 @@ mod tests {
             "reasoning": { "effort": "high" },
             "input": [{ "role": "user", "content": "hi" }]
         });
-        let result = responses_request_to_anthropic(input, 4096).unwrap();
+        let result = responses_request_to_anthropic_with_policy(
+            input,
+            4096,
+            AnthropicThinkingPolicy::Lenient,
+        )
+        .unwrap();
         assert_eq!(result["thinking"]["type"], "enabled");
         assert!(result["thinking"].get("budget_tokens").is_none());
         assert_eq!(result["output_config"]["effort"], "high");
@@ -2616,7 +2659,12 @@ mod tests {
             "reasoning": { "effort": "ultra" },
             "input": [{ "role": "user", "content": "hi" }]
         });
-        let result = responses_request_to_anthropic(input, 4096).unwrap();
+        let result = responses_request_to_anthropic_with_policy(
+            input,
+            4096,
+            AnthropicThinkingPolicy::Lenient,
+        )
+        .unwrap();
         assert_eq!(result["thinking"]["type"], "enabled");
         assert!(result["thinking"].get("budget_tokens").is_none());
         assert_eq!(result["output_config"]["effort"], "max");
@@ -2917,7 +2965,12 @@ mod tests {
             "reasoning": { "effort": "high" },
             "input": [{ "role": "user", "content": "hi" }]
         });
-        let result = responses_request_to_anthropic(input, 4096).unwrap();
+        let result = responses_request_to_anthropic_with_policy(
+            input,
+            4096,
+            AnthropicThinkingPolicy::Lenient,
+        )
+        .unwrap();
         assert_eq!(result["thinking"]["type"], "enabled");
         assert!(result["thinking"].get("budget_tokens").is_none());
         assert_eq!(result["output_config"]["effort"], "high");
@@ -2933,7 +2986,12 @@ mod tests {
             "reasoning": { "effort": "max" },
             "input": [{ "role": "user", "content": "hi" }]
         });
-        let result = responses_request_to_anthropic(input, 4096).unwrap();
+        let result = responses_request_to_anthropic_with_policy(
+            input,
+            4096,
+            AnthropicThinkingPolicy::Lenient,
+        )
+        .unwrap();
         assert_eq!(result["thinking"]["type"], "enabled");
         assert!(result["thinking"].get("budget_tokens").is_none());
         assert_eq!(result["output_config"]["effort"], "max");
@@ -2947,7 +3005,12 @@ mod tests {
             "reasoning": { "effort": "high" },
             "input": [{ "role": "user", "content": "hi" }]
         });
-        let result = responses_request_to_anthropic(input, 8192).unwrap();
+        let result = responses_request_to_anthropic_with_policy(
+            input,
+            8192,
+            AnthropicThinkingPolicy::Lenient,
+        )
+        .unwrap();
         assert_eq!(result["thinking"]["type"], "enabled");
         assert!(result["thinking"].get("budget_tokens").is_none());
         assert_eq!(result["output_config"]["effort"], "high");
@@ -3779,5 +3842,78 @@ data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":
             "data: {\"type\":\"message_stop\"}\n\n",
         );
         assert!(anthropic_sse_to_message_value(sse).is_err());
+    }
+
+    #[test]
+    fn review_strict_legacy_thinking_requires_budget_and_output_headroom() {
+        for limit in [1000, 4096, 40000] {
+            let body = json!({"model":"claude-sonnet-4-5", "max_output_tokens":limit,"reasoning":{"effort":"high"}, "temperature":0.5,"input":"hi"});
+            let strict = responses_request_to_anthropic_with_policy(
+                body.clone(),
+                8192,
+                AnthropicThinkingPolicy::Strict,
+            )
+            .unwrap();
+            if limit < 2048 {
+                assert!(strict.get("thinking").is_none());
+                assert_eq!(strict["temperature"], 0.5);
+            } else {
+                let budget = strict["thinking"]["budget_tokens"].as_u64().unwrap();
+                assert!(budget >= 1024 && budget <= limit / 2);
+            }
+            assert!(strict.get("output_config").is_none());
+            let lenient = responses_request_to_anthropic_with_policy(
+                body,
+                8192,
+                AnthropicThinkingPolicy::Lenient,
+            )
+            .unwrap();
+            assert!(lenient["thinking"].get("budget_tokens").is_none());
+            assert_eq!(lenient["output_config"]["effort"], "high");
+        }
+    }
+
+    #[test]
+    fn review_tool_ids_and_blank_structured_results_are_normalized_together() {
+        for id in ["valid-call_123", "call.with.dots/中文", &"x".repeat(90)] {
+            let body = json!({"model":"c","input":[{"role":"user","content":"run"},
+                {"type":"function_call","call_id":id,"name":"exec","arguments":"{}"},
+                {"type":"function_call_output","call_id":id,"output":[{"type":"output_text","text":"   "},{"type":"output_text","text":"ok"}]}]});
+            let out = responses_request_to_anthropic(body, 4096).unwrap();
+            let call = out["messages"][1]["content"][0]["id"].as_str().unwrap();
+            assert!(
+                call.len() <= 64
+                    && call
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            );
+            if id == "valid-call_123" {
+                assert_eq!(call, id);
+            }
+            assert_eq!(out["messages"][2]["content"][0]["tool_use_id"], call);
+            assert_eq!(
+                out["messages"][2]["content"][0]["content"],
+                json!([{"type":"text","text":"ok"}])
+            );
+        }
+    }
+
+    #[test]
+    fn review_aggregator_appends_signatures_and_flushes_open_tool_json() {
+        let events = [
+            json!({"type":"message_start","message":{"id":"m","content":[]}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"why","signature":"a"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"b"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":""}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t","name":"exec","input":{}}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"cmd\":\"ls\"}"}}),
+            json!({"type":"message_stop"}),
+        ];
+        let wire: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+        let out = anthropic_sse_to_message_value(&wire).unwrap();
+        assert_eq!(out["content"][0]["signature"], "ab");
+        assert_eq!(out["content"][1]["input"], json!({"cmd":"ls"}));
+        assert_eq!(out["stop_reason"], "max_tokens");
     }
 }

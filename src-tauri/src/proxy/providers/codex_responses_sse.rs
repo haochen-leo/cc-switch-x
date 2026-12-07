@@ -45,12 +45,14 @@ pub(crate) fn response_in_progress(response: &Value) -> Bytes {
     )
 }
 
-/// `response.completed`.
+/// Terminal success event; incomplete responses have a distinct Responses event type.
 pub(crate) fn response_completed(response: &Value) -> Bytes {
-    sse_event(
-        "response.completed",
-        json!({ "type": "response.completed", "response": response }),
-    )
+    let event = if response.get("status").and_then(Value::as_str) == Some("incomplete") {
+        "response.incomplete"
+    } else {
+        "response.completed"
+    };
+    sse_event(event, json!({ "type": event, "response": response }))
 }
 
 /// `response.failed`.
