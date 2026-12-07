@@ -89,51 +89,7 @@ pub fn get_codex_api_format(provider: &Provider) -> Option<&'static str> {
 /// OpenAI Chat Completions, even if the local Codex client is talking to CC
 /// Switch through the Responses API.
 pub fn codex_provider_uses_chat_completions(provider: &Provider) -> bool {
-    if let Some(api_format) = provider
-        .meta
-        .as_ref()
-        .and_then(|meta| meta.api_format.as_deref())
-        .or_else(|| {
-            provider
-                .settings_config
-                .get("api_format")
-                .and_then(|v| v.as_str())
-        })
-        .or_else(|| {
-            provider
-                .settings_config
-                .get("apiFormat")
-                .and_then(|v| v.as_str())
-        })
-    {
-        return is_chat_wire_api(api_format);
-    }
-
-    if let Some(wire_api) = provider
-        .settings_config
-        .get("config")
-        .and_then(|v| v.as_str())
-        .and_then(extract_codex_wire_api_from_toml)
-    {
-        return is_chat_wire_api(&wire_api);
-    }
-
-    if let Some(base_url) = provider
-        .settings_config
-        .get("base_url")
-        .or_else(|| provider.settings_config.get("baseURL"))
-        .and_then(|v| v.as_str())
-    {
-        return is_chat_completions_url(base_url);
-    }
-
-    provider
-        .settings_config
-        .get("config")
-        .and_then(|v| v.as_str())
-        .and_then(extract_codex_base_url_from_toml)
-        .map(|url| is_chat_completions_url(&url))
-        .unwrap_or(false)
+    get_codex_api_format(provider) == Some("openai_chat")
 }
 
 pub fn should_convert_codex_responses_to_chat(provider: &Provider, endpoint: &str) -> bool {
@@ -229,33 +185,7 @@ pub fn inject_codex_chat_prompt_cache_key(
 /// Determined solely from explicit config (apiFormat / wire_api); no base_url
 /// guessing — Anthropic gateway addresses vary widely and guessing easily misfires.
 pub fn codex_provider_uses_anthropic(provider: &Provider) -> bool {
-    if let Some(api_format) = provider
-        .meta
-        .as_ref()
-        .and_then(|meta| meta.api_format.as_deref())
-        .or_else(|| {
-            provider
-                .settings_config
-                .get("api_format")
-                .and_then(|v| v.as_str())
-        })
-        .or_else(|| {
-            provider
-                .settings_config
-                .get("apiFormat")
-                .and_then(|v| v.as_str())
-        })
-    {
-        return is_anthropic_wire_api(api_format);
-    }
-
-    provider
-        .settings_config
-        .get("config")
-        .and_then(|v| v.as_str())
-        .and_then(extract_codex_wire_api_from_toml)
-        .map(|wire_api| is_anthropic_wire_api(&wire_api))
-        .unwrap_or(false)
+    get_codex_api_format(provider) == Some("anthropic")
 }
 
 pub fn should_convert_codex_responses_to_anthropic(provider: &Provider, endpoint: &str) -> bool {
@@ -422,22 +352,12 @@ pub fn provider_needs_xai_responses_sanitize(provider: &Provider) -> bool {
 }
 
 fn provider_is_xai_native_responses(provider: &Provider) -> bool {
-    let config_text = provider
-        .settings_config
-        .get("config")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let Some(wire_api) = extract_codex_wire_api_from_toml(config_text) else {
-        return false;
-    };
-    if !wire_api.eq_ignore_ascii_case("responses") {
-        return false;
-    }
-    extract_codex_base_url_from_toml(config_text)
-        .and_then(|value| url::Url::parse(&value).ok())
-        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
-        .as_deref()
-        == Some("api.x.ai")
+    get_codex_api_format(provider) == Some("openai_responses")
+        && codex_provider_base_url(provider)
+            .and_then(|value| url::Url::parse(&value).ok())
+            .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+            .as_deref()
+            == Some("api.x.ai")
 }
 
 /// Whether native Responses traffic needs Codex's freeform `apply_patch`
@@ -510,6 +430,7 @@ pub fn provider_needs_responses_tool_search_bridge(
 ) -> bool {
     !codex_native_responses_uses_openai_private_contract(provider, upstream_model)
         && !provider.is_xai_oauth()
+        && !provider_is_xai_native_responses(provider)
 }
 
 /// Whether a native Responses Codex upstream should receive the OpenAI/ChatGPT
@@ -525,7 +446,10 @@ pub fn codex_native_responses_uses_openai_private_contract(
     provider: &Provider,
     upstream_model: Option<&str>,
 ) -> bool {
-    is_codex_official_provider(provider) || codex_model_looks_like_openai_gpt(upstream_model)
+    is_codex_official_provider(provider)
+        || (!provider.is_xai_oauth()
+            && !provider_is_xai_native_responses(provider)
+            && codex_model_looks_like_openai_gpt(upstream_model))
 }
 
 fn codex_model_looks_like_openai_gpt(model: Option<&str>) -> bool {
@@ -910,6 +834,20 @@ fn infer_codex_chat_reasoning_config(
         .unwrap_or_default()
         .to_ascii_lowercase();
     let name = provider.name.to_ascii_lowercase();
+
+    // Bailian serves multiple model families through its own Chat dialect. A
+    // vendor model name must not override the platform's enable_thinking field.
+    if is_bailian_provider(provider) {
+        return Some(CodexChatReasoningConfig {
+            supports_thinking: Some(true),
+            supports_effort: Some(false),
+            thinking_param: Some("enable_thinking".to_string()),
+            effort_param: Some("none".to_string()),
+            effort_value_mode: None,
+            output_format: Some("reasoning_content".to_string()),
+            effort_levels: None,
+        });
+    }
 
     // 平台优先：聚合 / 托管平台的 reasoning 接口由平台的推理框架决定，而非模型官方实现，
     // 因此先按平台标识（仅 name + base_url，不含 model 名）判定并覆盖模型规则。
@@ -1310,20 +1248,10 @@ impl ProviderAdapter for CodexAdapter {
 
             // 尝试解析 TOML 字符串格式
             if let Some(config_str) = config.as_str() {
-                if let Some(url) = crate::grok_config::extract_base_url(config_str) {
+                if let Some(url) = extract_codex_base_url_from_toml(config_str)
+                    .or_else(|| crate::grok_config::extract_base_url(config_str))
+                {
                     return Ok(url.trim_end_matches('/').to_string());
-                }
-                if let Some(start) = config_str.find("base_url = \"") {
-                    let rest = &config_str[start + 12..];
-                    if let Some(end) = rest.find('"') {
-                        return Ok(rest[..end].trim_end_matches('/').to_string());
-                    }
-                }
-                if let Some(start) = config_str.find("base_url = '") {
-                    let rest = &config_str[start + 12..];
-                    if let Some(end) = rest.find('\'') {
-                        return Ok(rest[..end].trim_end_matches('/').to_string());
-                    }
                 }
             }
         }
@@ -2854,5 +2782,81 @@ wire_api = "responses"
         }));
         assert!(provider_needs_responses_namespace_flatten(&grok_key));
         assert!(provider_needs_xai_responses_sanitize(&grok_key));
+    }
+
+    #[test]
+    fn review_native_protocol_pins_override_stale_metadata() {
+        for kind in ["codex_official", "xai_oauth"] {
+            let mut p = create_provider(
+                json!({"api_format":"openai_chat", "base_url":"https://api.x.ai/v1/chat/completions"}),
+            );
+            p.meta = Some(crate::provider::ProviderMeta {
+                provider_type: Some(kind.into()),
+                api_format: Some("anthropic".into()),
+                ..Default::default()
+            });
+            if kind == "codex_official" {
+                p.category = Some("official".into());
+                p.id = crate::database::CODEX_OFFICIAL_PROVIDER_ID.into();
+            }
+            assert_eq!(get_codex_api_format(&p), Some("openai_responses"));
+            assert!(!codex_provider_uses_chat_completions(&p));
+            assert!(!codex_provider_uses_anthropic(&p));
+        }
+    }
+
+    #[test]
+    fn review_base_url_uses_selected_toml_provider() {
+        let p = create_provider(
+            json!({"config":"# base_url = \"https://wrong.example\"\nmodel_provider=\"selected\"\n[model_providers.other]\nbase_url=\"https://other.example\"\n[model_providers.selected]\nbase_url='https://selected.example/v1/'\n"}),
+        );
+        assert_eq!(
+            CodexAdapter::new().extract_base_url(&p).unwrap(),
+            "https://selected.example/v1"
+        );
+    }
+
+    #[test]
+    fn review_bailian_platform_precedes_vendor_model_rules() {
+        for host in [
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "https://workspace.maas.aliyuncs.com/v1",
+        ] {
+            for model in ["deepseek-v3.2", "kimi-k2.5", "glm-5"] {
+                let p = create_provider(json!({"base_url":host,"model":model}));
+                let config =
+                    infer_codex_chat_reasoning_config(&p, &json!({"model":model})).unwrap();
+                assert_eq!(config.thinking_param.as_deref(), Some("enable_thinking"));
+            }
+        }
+        let mut p = create_provider(json!({"model":"glm-5"}));
+        p.name = "百炼".into();
+        assert_eq!(
+            infer_codex_chat_reasoning_config(&p, &json!({"model":"glm-5"}))
+                .unwrap()
+                .thinking_param
+                .as_deref(),
+            Some("enable_thinking")
+        );
+    }
+
+    #[test]
+    fn review_xai_json_native_gate_excludes_private_gpt_contract() {
+        for key in ["base_url", "baseURL"] {
+            let mut p = create_provider(json!({key:"https://api.x.ai/v1"}));
+            p.meta = Some(crate::provider::ProviderMeta {
+                api_format: Some("openai_responses".into()),
+                ..Default::default()
+            });
+            assert!(provider_needs_xai_responses_sanitize(&p));
+            assert!(!codex_native_responses_uses_openai_private_contract(
+                &p,
+                Some("gpt-5-mini")
+            ));
+            assert!(!provider_needs_responses_tool_search_bridge(
+                &p,
+                Some("grok-4")
+            ));
+        }
     }
 }
