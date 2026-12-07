@@ -799,15 +799,13 @@ pub fn responses_to_chat_completions(body: Value) -> Result<Value, ProxyError> {
 /// Convert an OpenAI Responses request into an OpenAI Chat Completions request,
 /// using provider-declared Codex Chat reasoning capabilities when available.
 pub fn responses_to_chat_completions_with_reasoning(
-    mut body: Value,
+    body: Value,
     reasoning_config: Option<&CodexChatReasoningConfig>,
 ) -> Result<Value, ProxyError> {
-    super::transform_codex_compaction::normalize_codex_user_role_context_messages(&mut body);
     responses_to_chat_completions_prepared(body, reasoning_config)
 }
 
-/// Convert a request whose user-role context normalization decision has already
-/// been made by the forwarder. This keeps the optimizer sub-switch authoritative.
+/// Convert an OpenAI Responses request using provider-declared reasoning capabilities.
 pub(crate) fn responses_to_chat_completions_prepared(
     body: Value,
     reasoning_config: Option<&CodexChatReasoningConfig>,
@@ -2818,6 +2816,8 @@ mod tests {
     use super::*;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
 
+    const CODEX_LOCAL_COMPACTION_HANDOFF_PREFIX: &str = "Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:";
+
     fn large_test_image_data_url() -> String {
         let bytes = b"CC_SWITCH_TOOL_MEDIA_SENTINEL".repeat(400);
         format!("data:image/png;base64,{}", STANDARD.encode(bytes))
@@ -2862,11 +2862,7 @@ mod tests {
     }
 
     fn codex_local_handoff_text(summary: &str) -> String {
-        format!(
-            "{}\n{}",
-            crate::proxy::providers::transform_codex_compaction::CODEX_LOCAL_COMPACTION_HANDOFF_PREFIX,
-            summary
-        )
+        format!("{CODEX_LOCAL_COMPACTION_HANDOFF_PREFIX}\n{summary}")
     }
 
     #[test]
@@ -3762,7 +3758,7 @@ mod tests {
     }
 
     #[test]
-    fn responses_request_to_chat_wraps_codex_local_compaction_handoff() {
+    fn responses_request_to_chat_preserves_trailing_codex_local_compaction_handoff() {
         let input = json!({
             "model": "kimi-k2.6",
             "input": [{
@@ -3781,12 +3777,40 @@ mod tests {
 
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0]["role"], "user");
-        assert!(text.starts_with("<conversation-checkpoint>"));
-        assert!(text.contains("historical context"));
-        assert!(text.contains("The user has sent a new message: continue."));
-        assert!(!text.contains(
-            crate::proxy::providers::transform_codex_compaction::CODEX_LOCAL_COMPACTION_HANDOFF_PREFIX
-        ));
+        assert_eq!(
+            text,
+            codex_local_handoff_text("The user has sent a new message: continue.")
+        );
+        assert!(!text.contains("<conversation-checkpoint>"));
+    }
+
+    #[test]
+    fn user_role_context_followed_by_user_preserves_both_messages_verbatim() {
+        let follow_up = " \nContinue the task.\n ";
+        for context in [
+            codex_local_handoff_text("Continue from checkpoint."),
+            "<subagent_notification>done</subagent_notification>".to_string(),
+            "<turn_aborted>interrupted</turn_aborted>".to_string(),
+        ] {
+            let context = format!(" \n{context}\n ");
+            for content in [
+                json!(context),
+                json!([{"type": "input_text", "text": context}]),
+            ] {
+                let result = convert_test_input(vec![
+                    json!({"role": "user", "content": content}),
+                    json!({"role": "user", "content": follow_up}),
+                ]);
+
+                assert_eq!(
+                    result["messages"],
+                    json!([
+                        {"role": "user", "content": context},
+                        {"role": "user", "content": follow_up}
+                    ])
+                );
+            }
+        }
     }
 
     #[test]
@@ -3830,9 +3854,7 @@ mod tests {
         assert!(messages[0]["content"]
             .as_str()
             .unwrap()
-            .starts_with(
-                crate::proxy::providers::transform_codex_compaction::CODEX_LOCAL_COMPACTION_HANDOFF_PREFIX
-            ));
+            .starts_with(CODEX_LOCAL_COMPACTION_HANDOFF_PREFIX));
     }
 
     #[test]
