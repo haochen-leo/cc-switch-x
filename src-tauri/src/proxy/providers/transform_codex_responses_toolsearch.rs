@@ -65,6 +65,19 @@ pub(crate) fn tool_search_namespace_restore_map(
     if let Some(input) = request_body.get("input") {
         collect_tool_search_output_namespace_restore(input, &mut map);
     }
+    // Promotion gives existing non-deferred functions precedence on collisions;
+    // the response restore map must make the identical choice.
+    if let Some(tools) = request_body.get("tools").and_then(Value::as_array) {
+        for tool in tools {
+            if tool.get("type").and_then(Value::as_str) == Some("function")
+                && tool.get("defer_loading").and_then(Value::as_bool) != Some(true)
+            {
+                if let Some(name) = tool.get("name").and_then(Value::as_str) {
+                    map.remove(name.trim());
+                }
+            }
+        }
+    }
     map
 }
 
@@ -125,9 +138,7 @@ pub(crate) fn promote_tool_search_output_tools(body: &mut Value) -> bool {
         .and_then(Value::as_array)
         .map(|items| items.iter().any(is_tool_search_carrier))
         .unwrap_or(false);
-    if !has_carrier {
-        return false;
-    }
+    let restore_map = tool_search_namespace_restore_map(body);
 
     // A top-level deferred declaration is only a lazy catalog entry. It is
     // not callable by the third-party upstream until a matching
@@ -139,6 +150,10 @@ pub(crate) fn promote_tool_search_output_tools(body: &mut Value) -> bool {
         let before = tools.len();
         tools.retain(|tool| tool.get("defer_loading").and_then(Value::as_bool) != Some(true));
         changed |= tools.len() != before;
+    }
+
+    if !has_carrier {
+        return changed;
     }
 
     // Existing non-deferred top-level tool names seed the dedup set.
@@ -173,6 +188,22 @@ pub(crate) fn promote_tool_search_output_tools(body: &mut Value) -> bool {
     if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
         for item in input.iter_mut() {
             changed |= rewrite_tool_search_carrier(item);
+            if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                if let (Some(namespace), Some(name)) = (
+                    item.get("namespace").and_then(Value::as_str),
+                    item.get("name").and_then(Value::as_str),
+                ) {
+                    let flat = flatten_namespace_tool_name(namespace, name);
+                    if restore_map
+                        .get(&flat)
+                        .is_some_and(|entry| entry.namespace == namespace && entry.name == name)
+                    {
+                        item["name"] = json!(flat);
+                        item.as_object_mut().unwrap().remove("namespace");
+                        changed = true;
+                    }
+                }
+            }
         }
     }
 
@@ -755,5 +786,27 @@ mod tests {
         assert!(output.contains("\"name\":\"js\""));
         assert!(output.contains("\"namespace\":\"mcp__node_repl\""));
         assert!(!output.contains("mcp__node_repl__js"));
+    }
+
+    #[test]
+    fn review_deferred_tools_stay_hidden_on_first_turn() {
+        let mut body = json!({"tools":[{"type":"function","name":"hidden","defer_loading":true},{"type":"function","name":"visible"}],"input":"hi"});
+        assert!(promote_tool_search_output_tools(&mut body));
+        assert_eq!(body["tools"], json!([{"type":"function","name":"visible"}]));
+    }
+
+    #[test]
+    fn review_discovered_calls_flatten_on_later_turns_without_hijacking_top_level_names() {
+        let carrier = json!({"type":"tool_search_output","call_id":"s","tools":[{"type":"namespace","name":"plugin","tools":[{"type":"function","name":"run","parameters":{"type":"object"}}]}]});
+        let mut body = json!({"tools":[],"input":[carrier.clone(),{"type":"function_call","call_id":"f","name":"run","namespace":"plugin","arguments":"{}"}]});
+        assert!(promote_tool_search_output_tools(&mut body));
+        assert_eq!(body["input"][1]["name"], "plugin__run");
+        assert!(body["input"][1].get("namespace").is_none());
+        let collision = json!({"tools":[{"type":"function","name":"plugin__run","parameters":{"type":"object","description":"local"}}],"input":[carrier]});
+        assert!(!tool_search_namespace_restore_map(&collision).contains_key("plugin__run"));
+        let mut collision = collision;
+        promote_tool_search_output_tools(&mut collision);
+        assert_eq!(collision["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(collision["tools"][0]["parameters"]["description"], "local");
     }
 }

@@ -76,6 +76,7 @@ struct PendingMessage {
     index: u64,
     item: Value,
     text: String,
+    initial_bytes: usize,
     blocks: Vec<Block>,
 }
 
@@ -85,6 +86,16 @@ impl PendingMessage {
             && event.get("content_index").and_then(Value::as_u64) == Some(0)
         {
             match event.get("type").and_then(Value::as_str) {
+                Some("response.content_part.added") => {
+                    if let Some(text) = event
+                        .pointer("/part/text")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.text = text.to_string();
+                        self.initial_bytes = text.len();
+                    }
+                }
                 Some("response.output_text.delta") => {
                     if let Some(delta) = event.get("delta").and_then(Value::as_str) {
                         self.text.push_str(delta);
@@ -134,6 +145,7 @@ struct SplitMessage {
     reasoning: Value,
     prefix_bytes: usize,
     delta_bytes: usize,
+    initial_bytes: usize,
     trim_separator: bool,
 }
 
@@ -168,6 +180,7 @@ impl StreamState {
                                     index,
                                     item: item.clone(),
                                     text: String::new(),
+                                    initial_bytes: message_text(item).map(str::len).unwrap_or(0),
                                     blocks: Vec::new(),
                                 });
                             }
@@ -188,8 +201,15 @@ impl StreamState {
             let needs_more =
                 prefix.is_empty() || "<think>".starts_with(prefix) || prefix.starts_with("<think>");
             if split.is_none() && needs_more && !boundary {
+                let has_think_prefix = prefix.starts_with("<think>");
                 self.pending = Some(pending);
-                return Vec::new();
+                // Preserve the incomplete-block fallback while keeping the outer
+                // idle timer alive during long native inline-thinking phases.
+                return if has_think_prefix {
+                    vec![Bytes::from_static(b": thinking\n\n")]
+                } else {
+                    Vec::new()
+                };
             }
 
             let mut out = Vec::new();
@@ -209,7 +229,7 @@ impl StreamState {
                     events.extend(sse::reasoning_close(index as u32, id, &thinking).0);
                     for bytes in events {
                         let block = Block::parse(String::from_utf8(bytes.to_vec()).unwrap());
-                        out.push(self.serialize(block.event.unwrap()));
+                        out.push(self.serialize(block.event.unwrap(), None));
                     }
                 }
                 self.splits.insert(
@@ -218,6 +238,7 @@ impl StreamState {
                         reasoning,
                         prefix_bytes: pending.text.len() - answer.len(),
                         delta_bytes: 0,
+                        initial_bytes: pending.initial_bytes,
                         trim_separator: true,
                     },
                 );
@@ -232,7 +253,7 @@ impl StreamState {
         self.emit(block).into_iter().collect()
     }
 
-    fn serialize(&mut self, mut event: Value) -> Bytes {
+    fn serialize(&mut self, mut event: Value, event_name: Option<&str>) -> Bytes {
         if self.changed {
             event["sequence_number"] = self.next_sequence.into();
         }
@@ -242,13 +263,16 @@ impl StreamState {
             .unwrap_or(self.next_sequence)
             + 1;
         let event_type = event["type"].as_str().unwrap_or("message").to_string();
-        sse::sse_event(&event_type, event)
+        sse::sse_event(event_name.unwrap_or(&event_type), event)
     }
 
     fn emit(&mut self, block: Block) -> Option<Bytes> {
         let Some(mut event) = block.event else {
             return Some(Bytes::from(block.raw));
         };
+        if event.get("type").and_then(Value::as_str).is_none() {
+            return Some(Bytes::from(block.raw));
+        }
         if !self.changed {
             self.next_sequence = event
                 .get("sequence_number")
@@ -275,8 +299,11 @@ impl StreamState {
                     if let Some(delta) = event.get("delta").and_then(Value::as_str) {
                         let skip = split
                             .prefix_bytes
-                            .saturating_sub(split.delta_bytes)
+                            .saturating_sub(split.initial_bytes + split.delta_bytes)
                             .min(delta.len());
+                        let skip = (skip..=delta.len())
+                            .find(|i| delta.is_char_boundary(*i))
+                            .unwrap_or(delta.len());
                         split.delta_bytes += delta.len();
                         let mut answer = &delta[skip..];
                         if split.trim_separator {
@@ -297,7 +324,15 @@ impl StreamState {
                 Some("response.content_part.added")
                     if event.get("content_index").and_then(Value::as_u64) == Some(0) =>
                 {
-                    event["part"]["text"] = "".into();
+                    if let Some(text) = event.pointer_mut("/part/text") {
+                        strip_text(text);
+                        if text
+                            .as_str()
+                            .is_some_and(|s| s.trim_start().starts_with("<think>"))
+                        {
+                            *text = "".into();
+                        }
+                    }
                 }
                 Some("response.content_part.done")
                     if event.get("content_index").and_then(Value::as_u64) == Some(0) =>
@@ -326,13 +361,20 @@ impl StreamState {
                     if split.reasoning["summary"][0]["text"].as_str() != Some("") {
                         normalized.push(split.reasoning.clone());
                     }
-                    strip_text(&mut item["content"][0]["text"]);
+                    if let Some(text) = item.pointer_mut("/content/0/text") {
+                        strip_text(text);
+                    }
                 }
                 normalized.push(item);
             }
             *output = normalized;
         }
-        Some(self.serialize(event))
+        let original_name = block
+            .raw
+            .lines()
+            .find_map(|line| strip_sse_field(line, "event"))
+            .map(str::trim);
+        Some(self.serialize(event, original_name))
     }
 
     fn finish(&mut self) -> Vec<Bytes> {
@@ -553,7 +595,10 @@ mod tests {
             vec!["文字 <think>只是示例</think>"],
         ] {
             let source = stream(&chunks);
-            assert_eq!(convert(&source, 5).await, source);
+            assert_eq!(
+                convert(&source, 5).await.replace(": thinking\n\n", ""),
+                source
+            );
         }
         let source = "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_native\",\"type\":\"reasoning\",\"encrypted_content\":\"opaque\",\"summary\":[]}}\n\n";
         assert_eq!(convert(source, 3).await, source);
@@ -608,5 +653,50 @@ mod tests {
         eprintln!("real replay: {} source events, {} normalized events, {} reasoning chars, {} answer chars; usage unchanged",
             original_events.len(), after.len(), result[0]["summary"][0]["text"].as_str().unwrap().chars().count(),
             result[1]["content"][0]["text"].as_str().unwrap().chars().count());
+    }
+
+    #[tokio::test]
+    async fn review_initial_text_utf8_delta_and_sparse_terminal_items_are_safe() {
+        let full = "<think>分析</think>答案";
+        let source=[
+            json!({"type":"response.output_item.added","output_index":0,"item":message("<think>分")}),
+            json!({"type":"response.output_text.delta","output_index":0,"item_id":"msg_test","content_index":0,"delta":"析</think>答案"}),
+            json!({"type":"response.output_text.done","output_index":0,"item_id":"msg_test","content_index":0,"text":full}),
+            json!({"type":"response.output_item.done","output_index":0,"item":message(full)}),
+            json!({"type":"response.completed","response":{"output":[{"type":"message","id":"msg_test","content":[]}]}}),
+        ].iter().map(|e|format!("event: {}\ndata: {e}\n\n",e["type"].as_str().unwrap())).collect::<String>();
+        let out = convert(&source, 1).await;
+        let events = events(&out);
+        let deltas: String = events
+            .iter()
+            .filter(|e| e["type"] == "response.output_text.delta")
+            .filter_map(|e| e["delta"].as_str())
+            .collect();
+        assert_eq!(deltas, "答案");
+        assert_eq!(
+            events.last().unwrap()["response"]["output"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn review_extension_event_header_is_preserved_after_think_split() {
+        let source = format!(
+            "{}event: vendor.ping\ndata: {{\"ping\":true}}\n\n",
+            stream(&["<think>why</think>ok"])
+        );
+        let out = convert(&source, 7).await;
+        assert!(out.contains("event: vendor.ping\ndata: {\"ping\":true}\n\n"));
+    }
+
+    #[tokio::test]
+    async fn review_unclosed_native_think_keeps_stream_alive_and_preserves_original_events() {
+        let source = stream(&["<think>still thinking", " long reasoning without closing"]);
+        let out = convert(&source, 5).await;
+        assert!(out.contains(": thinking\n\n"));
+        assert_eq!(out.replace(": thinking\n\n", ""), source);
     }
 }

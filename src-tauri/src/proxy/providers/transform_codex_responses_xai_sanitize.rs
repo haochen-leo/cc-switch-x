@@ -184,6 +184,32 @@ pub(crate) fn promote_additional_tools(body: &mut Value) -> bool {
                     if seen.insert(tool_dedup_key(tool)) {
                         merged.push(tool.clone());
                         promoted = true;
+                    } else if tool.get("type").and_then(Value::as_str) == Some("namespace") {
+                        if let Some(existing) = merged
+                            .iter_mut()
+                            .find(|existing| tool_dedup_key(existing) == tool_dedup_key(tool))
+                        {
+                            let key = if existing.get("tools").is_some() {
+                                "tools"
+                            } else {
+                                "children"
+                            };
+                            if let (Some(children), Some(additional)) = (
+                                existing.get_mut(key).and_then(Value::as_array_mut),
+                                tool.get("tools")
+                                    .or_else(|| tool.get("children"))
+                                    .and_then(Value::as_array),
+                            ) {
+                                let mut child_names: HashSet<_> =
+                                    children.iter().map(tool_dedup_key).collect();
+                                for child in additional {
+                                    if child_names.insert(tool_dedup_key(child)) {
+                                        children.push(child.clone());
+                                        promoted = true;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -251,9 +277,11 @@ fn strip_null_reasoning_content(body: &mut Value) -> bool {
 /// Keep only whitelisted tool types and drop a `tool_choice` that now points at
 /// a removed or unsupported tool.
 fn filter_unsupported_tools(body: &mut Value) -> bool {
-    let Some(tools) = body.get("tools").and_then(Value::as_array) else {
-        return false;
-    };
+    let tools = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let original_len = tools.len();
     let filtered: Vec<Value> = tools
         .iter()
@@ -1824,5 +1852,18 @@ mod tests {
             None
         );
         assert_eq!(body["model"], "gpt-5.6-sol");
+    }
+
+    #[test]
+    fn review_additional_tools_merge_namespace_children_without_losing_existing_schema() {
+        let mut body = json!({"tools":[{"type":"namespace","name":"app","tools":[{"type":"function","name":"one","description":"original"}]}],"input":[{"type":"additional_tools","tools":[{"type":"namespace","name":"app","tools":[{"type":"function","name":"one","description":"replacement"},{"type":"function","name":"two"}]}]}]});
+        assert!(promote_additional_tools(&mut body));
+        assert_eq!(body["tools"][0]["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(body["tools"][0]["tools"][0]["description"], "original");
+        assert!(body["input"].as_array().unwrap().is_empty());
+        let mut no_tools = json!({"tool_choice":{"type":"function","name":"missing"}});
+        assert!(filter_unsupported_tools(&mut no_tools));
+        assert!(no_tools.get("tool_choice").is_none());
+        assert!(no_tools.get("tools").is_none());
     }
 }

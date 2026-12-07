@@ -222,11 +222,12 @@ pub(crate) fn transform_response(body: &mut Value, context: &TransformContext) {
     if context.policy.apply_patch_bridge {
         transform_codex_apply_patch::restore_response_apply_patch_function_calls(body);
     }
-    if context.policy.normalize_response_output_item_ids {
-        transform_codex_chat::normalize_response_output_item_ids(body);
-    }
+    // Rewrite the item kind first: tool_search_call IDs use tsc_, not fc_.
     if context.policy.tool_search_bridge {
         transform_codex_responses_toolsearch::rewrite_tool_search_function_calls(body);
+    }
+    if context.policy.normalize_response_output_item_ids {
+        transform_codex_chat::normalize_response_output_item_ids(body);
     }
     if !context.restore_map.is_empty() {
         transform_codex_responses_namespace::restore_response_namespaces(
@@ -238,7 +239,9 @@ pub(crate) fn transform_response(body: &mut Value, context: &TransformContext) {
         transform_codex_responses_xai_sanitize::normalize_xai_function_call_integer_arguments(body);
     }
     transform_codex_apply_patch::sanitize_response_apply_patch_inputs(body);
-    transform_codex_responses_think::normalize_response(body);
+    if context.dialect != ResponsesDialect::OpenAiPrivateContract {
+        transform_codex_responses_think::normalize_response(body);
+    }
 }
 
 pub(crate) fn transform_response_stream(
@@ -252,14 +255,14 @@ pub(crate) fn transform_response_stream(
     } else {
         stream
     };
-    let stream = if context.policy.normalize_response_output_item_ids {
-        Box::pin(transform_codex_chat::create_response_output_id_normalize_sse_stream(stream))
+    let stream = if context.policy.tool_search_bridge {
+        Box::pin(transform_codex_responses_toolsearch::create_tool_search_call_sse_stream(stream))
             as ResponseByteStream
     } else {
         stream
     };
-    let stream = if context.policy.tool_search_bridge {
-        Box::pin(transform_codex_responses_toolsearch::create_tool_search_call_sse_stream(stream))
+    let stream = if context.policy.normalize_response_output_item_ids {
+        Box::pin(transform_codex_chat::create_response_output_id_normalize_sse_stream(stream))
             as ResponseByteStream
     } else {
         stream
@@ -284,7 +287,11 @@ pub(crate) fn transform_response_stream(
     let stream =
         Box::pin(transform_codex_apply_patch::create_apply_patch_input_sanitize_sse_stream(stream))
             as ResponseByteStream;
-    Box::pin(transform_codex_responses_think::normalize_stream(stream))
+    if context.dialect == ResponsesDialect::OpenAiPrivateContract {
+        stream
+    } else {
+        Box::pin(transform_codex_responses_think::normalize_stream(stream))
+    }
 }
 
 /// Remove reasoning ciphertext not minted by OpenAI before a request reaches an
@@ -349,17 +356,38 @@ fn adapt_automation_update_function_schema(body: &mut Value) -> usize {
     let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) else {
         return 0;
     };
+    adapt_automation_update_tools(tools)
+}
+
+fn adapt_automation_update_tools(tools: &mut [Value]) -> usize {
     let mut changed = 0;
     for tool in tools {
+        if tool.get("type").and_then(Value::as_str) == Some("namespace") {
+            let key = if tool.get("tools").is_some() {
+                "tools"
+            } else {
+                "children"
+            };
+            if let Some(children) = tool.get_mut(key).and_then(Value::as_array_mut) {
+                changed += adapt_automation_update_tools(children);
+            }
+            continue;
+        }
         if tool.get("type").and_then(Value::as_str) != Some("function") {
             continue;
         }
-        if tool.get("name").and_then(Value::as_str) != Some("automation_update") {
+        let name = tool.get("name").and_then(Value::as_str).unwrap_or_default();
+        if name != "automation_update" && !name.ends_with("__automation_update") {
             continue;
         }
         let adapted = automation_update_flat_schema();
-        if tool.get("parameters") != Some(&adapted) {
+        if tool.get("parameters") != Some(&adapted)
+            || tool.get("strict").and_then(Value::as_bool) == Some(true)
+        {
             tool["parameters"] = adapted;
+            // This partial-update schema deliberately has optional properties;
+            // retaining strict:true would make it invalid on strict validators.
+            tool["strict"] = json!(false);
             changed += 1;
         }
     }
@@ -824,5 +852,68 @@ mod tests {
                 target.id
             );
         }
+    }
+
+    #[test]
+    fn review_xai_unknown_client_model_uses_configured_fallback_and_strict_dialect() {
+        let mut p = provider("xai", "https://api.x.ai/v1");
+        p.settings_config["api_format"] = json!("openai_responses");
+        p.settings_config["model"] = json!("grok-4");
+        let prepared = prepare_request(
+            json!({"model":"gpt-5-mini","input":"hi"}),
+            &p,
+            Some("grok-4"),
+        )
+        .unwrap();
+        assert_eq!(prepared.context.dialect, ResponsesDialect::XaiStrict);
+        assert_eq!(prepared.body["model"], "grok-4");
+    }
+
+    #[test]
+    fn review_tool_search_type_is_restored_before_id_normalization() {
+        let p = provider("third", "https://third.example/v1");
+        let context = prepare_request(
+            json!({"model":"qwen","input":"hi","tools":[{"type":"tool_search"}]}),
+            &p,
+            Some("qwen"),
+        )
+        .unwrap()
+        .context;
+        let mut body = json!({"output":[{"id":"raw","type":"function_call","name":"tool_search","call_id":"s","arguments":"{\"query\":\"test\"}"}]});
+        transform_response(&mut body, &context);
+        assert_eq!(body["output"][0]["type"], "tool_search_call");
+        assert!(body["output"][0]["id"]
+            .as_str()
+            .unwrap()
+            .starts_with("tsc_"));
+    }
+
+    #[test]
+    fn review_nested_automation_schema_turns_off_incompatible_strict_mode() {
+        let mut body = json!({"tools":[{"type":"namespace","name":"codex_app","tools":[{"type":"function","name":"automation_update","strict":true,"parameters":{"oneOf":[]}}]}]});
+        assert_eq!(adapt_automation_update_function_schema(&mut body), 1);
+        let tool = &body["tools"][0]["tools"][0];
+        assert_eq!(tool["strict"], false);
+        assert_eq!(tool["parameters"]["type"], "object");
+        assert!(tool["parameters"]["properties"].get("mode").is_some());
+        assert_eq!(adapt_automation_update_function_schema(&mut body), 0);
+    }
+
+    #[tokio::test]
+    async fn review_private_contract_inline_think_stream_is_untouched() {
+        use futures::TryStreamExt;
+        let p = provider("relay", "https://relay.example/v1");
+        let context = prepare_request(json!({"model":"gpt-5.4","input":"hi"}), &p, Some("gpt-5.4"))
+            .unwrap()
+            .context;
+        let raw=b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"<think>native</think>answer\"}\n\n";
+        let chunks = transform_response_stream(
+            Box::pin(futures::stream::iter(vec![Ok(Bytes::from_static(raw))])),
+            context,
+        )
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+        assert_eq!(chunks.concat(), raw);
     }
 }
