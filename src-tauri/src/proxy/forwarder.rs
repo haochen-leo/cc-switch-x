@@ -210,10 +210,19 @@ pub struct RequestForwarder {
 }
 
 impl RequestForwarder {
-    fn apply_pre_send_optimizers(&self, body: &Value, provider: &Provider) -> Value {
+    fn apply_pre_send_optimizers(
+        &self,
+        app_type: &AppType,
+        body: &Value,
+        provider: &Provider,
+    ) -> Value {
         let mut provider_body = body.clone();
 
-        if !self.optimizer_config.enabled {
+        // The incoming body is Anthropic-shaped only on the Claude chain. Codex
+        // bridges apply their protocol-specific thinking policy after conversion.
+        if !matches!(app_type, AppType::Claude | AppType::ClaudeDesktop)
+            || !self.optimizer_config.enabled
+        {
             return provider_body;
         }
 
@@ -718,7 +727,7 @@ impl RequestForwarder {
 
             // PRE-SEND 优化器：每个 provider 独立处理，thinking 适用于全部 Claude 兼容请求，
             // cache 注入仅作用于 Bedrock。
-            let mut provider_body = self.apply_pre_send_optimizers(&body, provider);
+            let mut provider_body = self.apply_pre_send_optimizers(app_type, &body, provider);
 
             let provider_type = ProviderType::from_app_type_and_config(app_type, provider);
             let is_anthropic_provider = matches!(
@@ -897,8 +906,8 @@ impl RequestForwarder {
                                         let mut status = self.status.write().await;
                                         status.success_requests += 1;
                                         status.last_error = None;
-                                        let should_switch =
-                                            self.current_provider_id_at_start.as_str()
+                                        let should_switch = !self.suppress_current_provider_sync
+                                            && self.current_provider_id_at_start.as_str()
                                                 != provider.id.as_str();
                                         if should_switch {
                                             status.failover_count += 1;
@@ -2052,11 +2061,21 @@ impl RequestForwarder {
         } else {
             mapped_body
         };
-        let codex_native_responses_upstream_model = request_body
-            .get("model")
-            .and_then(|m| m.as_str())
-            .filter(|m| !m.is_empty())
-            .map(str::to_string);
+        // xAI may receive a client-only subagent SKU. Its configured model is
+        // the fallback, while catalog-approved mapped models remain untouched.
+        let codex_native_responses_upstream_model =
+            if super::providers::provider_needs_xai_responses_sanitize(provider) {
+                super::providers::codex_provider_upstream_model(provider)
+            } else {
+                None
+            }
+            .or_else(|| {
+                request_body
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_string)
+            });
         let is_codex_native_responses = should_transform_codex_native_responses(
             app_type,
             endpoint,
@@ -2894,11 +2913,13 @@ impl RequestForwarder {
                 .await?;
             // Streaming requests normally return SSE. If a compatible gateway
             // explicitly returns JSON instead, buffer and validate it inside the retry
-            // loop as well so a 2xx Anthropic error envelope can still fail over. Do
+            // loop as well so a 2xx Chat/Anthropic error envelope can still fail over. Do
             // not buffer unknown content types: some gateways omit the SSE header.
-            if codex_responses_to_anthropic && (!request_is_streaming || response.is_json()) {
+            if (codex_responses_to_anthropic || codex_responses_to_chat)
+                && (!request_is_streaming || response.is_json())
+            {
                 response = self
-                    .validate_codex_anthropic_success_response(response)
+                    .validate_codex_bridge_success_response(response)
                     .await?;
             } else if matches!(
                 resolved_claude_api_format.as_deref(),
@@ -3036,7 +3057,7 @@ impl RequestForwarder {
         Some(format!(
             "{session_key}\0{}\0{}",
             provider.id,
-            model.unwrap_or_default().trim()
+            super::model_mapper::strip_one_m_suffix_for_upstream(model.unwrap_or_default()).trim()
         ))
     }
 
@@ -3150,10 +3171,10 @@ impl RequestForwarder {
         Ok(ProxyResponse::buffered(status, headers, body))
     }
 
-    /// Some Anthropic-compatible gateways return an Anthropic error envelope with
+    /// Some Chat/Anthropic-compatible gateways return an error envelope with
     /// HTTP 2xx. Validate it inside the retry loop so the request can fail over to
     /// the next provider; the response transformer runs too late for that.
-    async fn validate_codex_anthropic_success_response(
+    async fn validate_codex_bridge_success_response(
         &self,
         response: ProxyResponse,
     ) -> Result<ProxyResponse, ProxyError> {
@@ -3171,9 +3192,9 @@ impl RequestForwarder {
             None => raw.to_vec(),
         };
 
-        if let Some(message) = codex_anthropic_error_envelope_message(&decoded) {
+        if let Some(message) = codex_bridge_error_envelope_message(&decoded) {
             return Err(ProxyError::TransformError(format!(
-                "Anthropic upstream returned a 2xx error envelope: {message}"
+                "Codex upstream returned a 2xx error envelope: {message}"
             )));
         }
 
@@ -3756,9 +3777,14 @@ fn is_codex_client_fingerprint_header(key_str: &str) -> bool {
         || key_str.starts_with("x-codex-")
 }
 
-fn codex_anthropic_error_envelope_message(body: &[u8]) -> Option<String> {
+fn codex_bridge_error_envelope_message(body: &[u8]) -> Option<String> {
     let value: Value = serde_json::from_slice(body).ok()?;
-    if value.get("type").and_then(Value::as_str) != Some("error") && value.get("error").is_none() {
+    if value.get("type").and_then(Value::as_str) != Some("error")
+        && value
+            .get("error")
+            .and_then(super::handlers::error_event_message)
+            .is_none()
+    {
         return None;
     }
     let error = value.get("error").unwrap_or(&value);
@@ -4231,16 +4257,12 @@ fn should_preserve_exact_header_case(
 }
 
 fn is_streaming_request(endpoint: &str, body: &Value, headers: &axum::http::HeaderMap) -> bool {
-    if body
-        .get("stream")
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false)
-    {
+    if endpoint.contains("streamGenerateContent") || endpoint.contains("alt=sse") {
         return true;
     }
 
-    if endpoint.contains("streamGenerateContent") || endpoint.contains("alt=sse") {
-        return true;
+    if let Some(stream) = body.get("stream").and_then(Value::as_bool) {
+        return stream;
     }
 
     headers
@@ -4690,7 +4712,7 @@ mod tests {
             "messages": [{"role": "user", "content": "hello"}]
         });
 
-        let optimized = fwd.apply_pre_send_optimizers(&body, &provider);
+        let optimized = fwd.apply_pre_send_optimizers(&AppType::Claude, &body, &provider);
 
         assert_eq!(optimized["thinking"]["type"], "adaptive");
         assert!(optimized["thinking"].get("budget_tokens").is_none());
@@ -5417,11 +5439,11 @@ mod tests {
     fn codex_anthropic_2xx_error_envelope_is_detected_for_failover() {
         let body = br#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#;
         assert_eq!(
-            codex_anthropic_error_envelope_message(body).as_deref(),
+            codex_bridge_error_envelope_message(body).as_deref(),
             Some("overloaded_error: busy")
         );
         assert!(
-            codex_anthropic_error_envelope_message(br#"{"type":"message","content":[]}"#).is_none()
+            codex_bridge_error_envelope_message(br#"{"type":"message","content":[]}"#).is_none()
         );
     }
 
@@ -6406,5 +6428,158 @@ mod tests {
         });
         let body = body_with_image("any-model");
         assert!(fwd.media_retry_should_trigger("Claude", false, &body, &image_unsupported_error()));
+    }
+
+    #[test]
+    fn review_codex_optimizers_do_not_inject_anthropic_fields() {
+        let mut fwd = test_forwarder(Duration::from_secs(1), Duration::from_secs(1));
+        fwd.optimizer_config.enabled = true;
+        let provider = test_provider_with_type(Some("anthropic"));
+        for app in [AppType::Codex, AppType::GrokBuild, AppType::Gemini] {
+            for endpoint in [
+                "/v1/responses",
+                "/v1/responses/compact",
+                "/v1/chat/completions",
+            ] {
+                let body = json!({"model":"claude-opus-4-8", "input":"hi", "stream":true});
+                assert_eq!(
+                    fwd.apply_pre_send_optimizers(&app, &body, &provider),
+                    body,
+                    "{endpoint}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn review_compaction_retry_finds_one_m_session_tools() {
+        let fwd = test_forwarder(Duration::from_secs(1), Duration::from_secs(1));
+        let provider = test_provider_with_models("p", "p", json!({"api_format":"anthropic"}));
+        let body = json!({"model":"claude-sonnet-4-6[1m]", "prompt_cache_key":"session", "input":[{"type":"message", "role":"user", "content":"You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary that another LLM will use to resume the task."}], "tools":[]});
+        assert!(super::super::handler_context::is_codex_local_compaction_request(&body));
+        let key = fwd
+            .codex_tool_cache_key(&body, &provider, Some("claude-sonnet-4-6[1m]"))
+            .unwrap();
+        fwd.codex_chat_history
+            .record_session_tools(
+                &key,
+                vec![json!({"type":"function", "name":"exec"})],
+                Some(true),
+            )
+            .await;
+        let error = ProxyError::UpstreamError {
+            status: 400,
+            body: Some("tool_choice requires tools".into()),
+            retry_after_ms: None,
+        };
+        assert!(
+            fwd.should_retry_compaction_without_tool_choice(
+                &AppType::Codex,
+                &provider,
+                "/v1/responses",
+                &body,
+                false,
+                &error
+            )
+            .await
+        );
+    }
+
+    #[test]
+    fn review_explicit_stream_false_beats_accept() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::ACCEPT,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        for endpoint in [
+            "/v1/responses",
+            "/v1/messages",
+            "/v1/chat/completions",
+            "/v1beta/models/gemini:generateContent",
+        ] {
+            assert!(!is_streaming_request(
+                endpoint,
+                &json!({"stream":false}),
+                &headers
+            ));
+            assert!(is_streaming_request(endpoint, &json!({}), &headers));
+        }
+        assert!(is_streaming_request(
+            "/v1beta/models/gemini:streamGenerateContent?alt=sse",
+            &json!({}),
+            &HeaderMap::new()
+        ));
+    }
+
+    #[tokio::test]
+    async fn review_chat_json_error_is_validated_before_returning_success() {
+        let fwd = test_forwarder(Duration::from_secs(1), Duration::from_secs(1));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        for body in [
+            json!({"error":{"message":"quota exceeded"}}),
+            json!({"error":null, "choices":[{"message":{"content":"ok"}}]}),
+        ] {
+            let response = ProxyResponse::buffered(
+                http::StatusCode::OK,
+                headers.clone(),
+                Bytes::from(body.to_string()),
+            );
+            let result = fwd.validate_codex_bridge_success_response(response).await;
+            assert_eq!(result.is_err(), body["error"].is_object());
+        }
+    }
+
+    #[tokio::test]
+    async fn review_media_retry_in_aggregate_route_does_not_switch_active_provider() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let app=axum::Router::new().route("/v1/chat/completions",axum::routing::post(move || {
+            let count=count.clone();
+            async move {
+                if count.fetch_add(1,Ordering::SeqCst)==0 {
+                    (StatusCode::BAD_REQUEST, axum::Json(json!({"error":{"message":"image input is not supported"}})))
+                } else { (StatusCode::OK, axum::Json(json!({"id":"c", "choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}))) }
+            }
+        }));
+        // This listener belongs only to the test fixture, never the running app.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind media retry fixture");
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let mut fwd = test_forwarder(Duration::from_secs(2), Duration::from_secs(2));
+        fwd.suppress_current_provider_sync = true;
+        fwd.current_provider_id_at_start = "aggregate".into();
+        fwd.rectifier_config.request_media_heuristic = false;
+        let p = test_provider_with_models(
+            "target",
+            "target",
+            json!({"base_url":format!("http://{addr}/v1"),"api_format":"openai_chat","auth":{"OPENAI_API_KEY":"fixture"}}),
+        );
+        fwd.db.save_provider("codex", &p).unwrap();
+        let body = json!({"model":"fixture-vision","input":[{"role":"user","content":[{"type":"input_text","text":"describe"},{"type":"input_image","image_url":"data:image/png;base64,aGVsbG8="}]}],"stream":false});
+        let result = fwd
+            .forward_with_retry(
+                &AppType::Codex,
+                http::Method::POST,
+                "/v1/responses",
+                body,
+                HeaderMap::new(),
+                Extensions::new(),
+                vec![p],
+            )
+            .await;
+        server.abort();
+        assert!(result.is_ok(), "media retry should succeed");
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert_eq!(fwd.status.read().await.failover_count, 0);
     }
 }

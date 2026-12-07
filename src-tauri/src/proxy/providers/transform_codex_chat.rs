@@ -338,7 +338,8 @@ where
 
 #[derive(Debug, Default)]
 struct ResponseOutputIdNormalizationState {
-    id_map: HashMap<String, String>,
+    id_map: HashMap<(Option<u64>, String), String>,
+    output_index: Option<u64>,
 }
 
 fn normalize_response_output_item_ids_with_state(
@@ -347,7 +348,8 @@ fn normalize_response_output_item_ids_with_state(
 ) -> usize {
     let mut changed = 0;
     if let Some(output) = value.get_mut("output").and_then(Value::as_array_mut) {
-        for item in output {
+        for (index, item) in output.iter_mut().enumerate() {
+            state.output_index = Some(index as u64);
             if normalize_response_output_item_id(item, state).is_some() {
                 changed += 1;
             }
@@ -363,12 +365,28 @@ fn normalize_response_output_item_id(
     item: &mut Value,
     state: &mut ResponseOutputIdNormalizationState,
 ) -> Option<(String, String)> {
+    let old_id = item.get("id").and_then(Value::as_str)?.to_string();
+    if old_id.trim().is_empty() {
+        return None;
+    }
+    let key = (state.output_index, old_id.clone());
+    // An added event may not carry ciphertext until done/completed. Keep the
+    // first ID decision for that item throughout its lifecycle.
+    if let Some(new_id) = state.id_map.get(&key) {
+        if new_id == &old_id {
+            return None;
+        }
+        let new_id = new_id.clone();
+        item["id"] = json!(new_id);
+        return Some((old_id, new_id));
+    }
     if item.get("type").and_then(Value::as_str) == Some("reasoning")
         && item
             .get("encrypted_content")
             .and_then(Value::as_str)
-            .is_some_and(|value| !value.is_empty())
+            .is_some_and(|s| !s.is_empty())
     {
+        state.id_map.insert(key, old_id);
         return None;
     }
     let required_prefix = item
@@ -384,13 +402,28 @@ fn normalize_item_id_with_state(
     state: &mut ResponseOutputIdNormalizationState,
 ) -> Option<(String, String)> {
     let old_id = item.get("id").and_then(Value::as_str)?.to_string();
-    if old_id.starts_with(required_prefix) && is_canonical_responses_item_id(&old_id) {
+    if old_id.trim().is_empty() {
         return None;
     }
+    let reused = state
+        .id_map
+        .keys()
+        .any(|(index, raw)| raw == &old_id && *index != state.output_index);
+    if !reused && old_id.starts_with(required_prefix) && is_canonical_responses_item_id(&old_id) {
+        state
+            .id_map
+            .insert((state.output_index, old_id.clone()), old_id);
+        return None;
+    }
+    let seed = if reused {
+        format!("{:?}:{old_id}", state.output_index)
+    } else {
+        old_id.clone()
+    };
     let new_id = state
         .id_map
-        .entry(old_id.clone())
-        .or_insert_with(|| normalized_responses_item_id(required_prefix, &old_id))
+        .entry((state.output_index, old_id.clone()))
+        .or_insert_with(|| normalized_responses_item_id(required_prefix, &seed))
         .clone();
     item["id"] = json!(new_id.clone());
     Some((old_id, new_id))
@@ -558,6 +591,7 @@ fn normalize_response_output_id_sse_event(
     state: &mut ResponseOutputIdNormalizationState,
 ) -> usize {
     let mut changed = 0;
+    state.output_index = event.get("output_index").and_then(Value::as_u64);
     if let Some(item) = event.get_mut("item") {
         if let Some((old_id, new_id)) = normalize_response_output_item_id(item, state) {
             if event.get("item_id").and_then(Value::as_str) == Some(old_id.as_str()) {
@@ -567,11 +601,22 @@ fn normalize_response_output_id_sse_event(
             changed += 1;
         }
     }
-    if let Some(item_id) = event
-        .get("item_id")
-        .and_then(Value::as_str)
-        .and_then(|id| state.id_map.get(id).cloned())
-    {
+    if let Some(item_id) = event.get("item_id").and_then(Value::as_str).and_then(|id| {
+        state
+            .id_map
+            .get(&(state.output_index, id.to_string()))
+            .cloned()
+            .or_else(|| {
+                // Events without output_index can only use an unambiguous mapping.
+                let mut matches = state
+                    .id_map
+                    .iter()
+                    .filter(|((_, raw), _)| raw == id)
+                    .map(|(_, value)| value);
+                let first = matches.next()?;
+                matches.all(|value| value == first).then(|| first.clone())
+            })
+    }) {
         event["item_id"] = json!(item_id);
         changed += 1;
     }
@@ -608,6 +653,11 @@ impl CodexToolContext {
 
     pub(crate) fn lookup_chat_name(&self, chat_name: &str) -> Option<&CodexToolSpec> {
         self.chat_name_to_spec.get(chat_name)
+    }
+
+    pub(crate) fn is_tool_search_chat_name(&self, name: &str) -> bool {
+        self.lookup_chat_name(name)
+            .is_some_and(|spec| spec.kind == CodexToolKind::ToolSearch)
     }
 
     pub(crate) fn is_custom_tool_chat_name(&self, chat_name: &str) -> bool {
@@ -836,7 +886,13 @@ pub(crate) fn responses_to_chat_completions_prepared(
 
     let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("");
     if let Some(max_tokens) = body.get("max_output_tokens") {
-        if super::transform::is_openai_o_series(model) {
+        if super::transform::is_openai_o_series(model.rsplit('/').next().unwrap_or(model))
+            || model
+                .rsplit('/')
+                .next()
+                .unwrap_or(model)
+                .starts_with("gpt-5")
+        {
             result["max_completion_tokens"] = max_tokens.clone();
         } else {
             result["max_tokens"] = max_tokens.clone();
@@ -2267,8 +2323,8 @@ pub(crate) fn chat_completion_to_response_with_context(
         "usage": chat_usage_to_responses_usage(body.get("usage"))
     });
 
-    if finish_reason == Some("length") {
-        response["incomplete_details"] = json!({ "reason": "max_output_tokens" });
+    if response_status_from_finish_reason(finish_reason) == "incomplete" {
+        response["incomplete_details"] = json!({ "reason": if finish_reason == Some("content_filter") { "content_filter" } else { "max_output_tokens" } });
     }
 
     Ok(response)
@@ -2450,7 +2506,16 @@ fn chat_tool_call_to_response_item(
         .unwrap_or_else(|| format!("call_{index}"));
     let function = tool_call.get("function").unwrap_or(&Value::Null);
     let name = function.get("name").and_then(|v| v.as_str()).unwrap_or("");
-    let arguments = canonicalize_tool_arguments(function.get("arguments"));
+    let arguments = if tool_context.is_custom_tool_chat_name(name)
+        && function
+            .get("arguments")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().is_empty())
+    {
+        String::new()
+    } else {
+        canonicalize_tool_arguments(function.get("arguments"))
+    };
 
     let item_id = response_tool_call_item_id_from_chat_name(&call_id, name, tool_context);
     response_tool_call_item_from_chat_name(
@@ -2495,7 +2560,16 @@ fn chat_legacy_function_call_to_response_item(
         return None;
     }
 
-    let arguments = canonicalize_tool_arguments(function_call.get("arguments"));
+    let arguments = if tool_context.is_custom_tool_chat_name(name)
+        && function_call
+            .get("arguments")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().is_empty())
+    {
+        String::new()
+    } else {
+        canonicalize_tool_arguments(function_call.get("arguments"))
+    };
 
     let item_id = response_tool_call_item_id_from_chat_name(call_id, name, tool_context);
     Some(response_tool_call_item_from_chat_name(
@@ -2514,7 +2588,9 @@ pub(crate) fn response_tool_call_item_id_from_chat_name(
     chat_name: &str,
     tool_context: &CodexToolContext,
 ) -> String {
-    if tool_context.is_custom_tool_chat_name(chat_name) {
+    if tool_context.is_tool_search_chat_name(chat_name) {
+        responses_item_id_from_call_id("tsc_", call_id)
+    } else if tool_context.is_custom_tool_chat_name(chat_name) {
         responses_item_id_from_call_id("ctc_", call_id)
     } else {
         responses_item_id_from_call_id("fc_", call_id)
@@ -2574,6 +2650,7 @@ fn response_tool_search_call_item(
 ) -> Value {
     let parsed_arguments = parse_tool_arguments_object(arguments);
     let mut item = json!({
+        "id": responses_item_id_from_call_id("tsc_", call_id),
         "type": "tool_search_call",
         "call_id": call_id,
         "status": status,
@@ -2722,7 +2799,7 @@ pub(crate) fn chat_usage_to_responses_usage(usage: Option<&Value>) -> Value {
 }
 
 pub(crate) fn response_id_from_chat_id(id: Option<&str>) -> String {
-    let id = id.unwrap_or("ccswitch");
+    let id = id.filter(|id| !id.trim().is_empty()).unwrap_or("ccswitch");
     if id.starts_with("resp_") {
         id.to_string()
     } else {
@@ -2732,7 +2809,7 @@ pub(crate) fn response_id_from_chat_id(id: Option<&str>) -> String {
 
 pub(crate) fn response_status_from_finish_reason(finish_reason: Option<&str>) -> &'static str {
     match finish_reason {
-        Some("length") => "incomplete",
+        Some("length" | "content_filter") => "incomplete",
         _ => "completed",
     }
 }
@@ -4042,7 +4119,7 @@ mod tests {
         assert_eq!(result["tools"][0]["function"]["name"], "get_weather");
         assert_eq!(result["tools"][0]["function"]["strict"], true);
         assert_eq!(result["tool_choice"]["function"]["name"], "get_weather");
-        assert_eq!(result["max_tokens"], 100);
+        assert_eq!(result["max_completion_tokens"], 100);
         assert_eq!(result["reasoning_effort"], "high");
     }
 
@@ -7466,5 +7543,40 @@ mod tests {
             format!("fc_ccswitch_{}", short_sha256_hex(dirty_id.as_bytes()))
         );
         assert_eq!(body["input"][1]["id"], "fc_clean_call");
+    }
+
+    #[test]
+    fn review_reasoning_model_limits_and_content_filter_status() {
+        for model in ["gpt-5.4", "openai/o3", "o4-mini"] {
+            let out = responses_to_chat_completions(
+                json!({"model":model,"max_output_tokens":123,"input":"hi"}),
+            )
+            .unwrap();
+            assert_eq!(out["max_completion_tokens"], 123);
+            assert!(out.get("max_tokens").is_none());
+        }
+        let out=chat_completion_to_response(json!({"id":"", "choices":[{"message":{"refusal":"no"},"finish_reason":"content_filter"}]})).unwrap();
+        assert_eq!(out["id"], "resp_ccswitch");
+        assert_eq!(out["status"], "incomplete");
+        assert_eq!(out["incomplete_details"]["reason"], "content_filter");
+    }
+
+    #[test]
+    fn review_native_output_id_decisions_survive_late_ciphertext_and_reused_ids() {
+        let mut state = ResponseOutputIdNormalizationState::default();
+        let mut added = json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"raw"}});
+        normalize_response_output_id_sse_event(&mut added, &mut state);
+        let id = added["item"]["id"].clone();
+        let mut done = json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"raw","encrypted_content":"opaque"}});
+        normalize_response_output_id_sse_event(&mut done, &mut state);
+        assert_eq!(done["item"]["id"], id);
+        let mut completed = json!({"type":"response.completed","response":{"output":[{"type":"reasoning","id":"raw","encrypted_content":"opaque"},{"type":"message","id":"raw","content":[]},{"type":"message","id":""}]}});
+        normalize_response_output_id_sse_event(&mut completed, &mut state);
+        assert_eq!(completed["response"]["output"][0]["id"], id);
+        assert_ne!(completed["response"]["output"][1]["id"], id);
+        assert_eq!(completed["response"]["output"][2]["id"], "");
+        let mut reused = json!({"output":[{"type":"message","id":"msg_same"},{"type":"message","id":"msg_same"}]});
+        normalize_response_output_item_ids(&mut reused);
+        assert_ne!(reused["output"][0]["id"], reused["output"][1]["id"]);
     }
 }

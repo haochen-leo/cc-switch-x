@@ -231,7 +231,7 @@ pub(crate) fn strip_leading_think_open_tag(text: &str) -> Option<String> {
     let after_ws = &text[leading_ws_len..];
     after_ws
         .strip_prefix(THINK_OPEN_TAG)
-        .map(|value| value.trim().to_string())
+        .map(|value| value.trim_start().to_string())
 }
 
 fn strip_think_answer_separator(text: &str) -> &str {

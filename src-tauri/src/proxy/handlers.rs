@@ -1719,6 +1719,7 @@ async fn handle_codex_native_responses_transform(
     if response.is_sse() || (is_stream && !response.is_json()) {
         let mut response_headers = response.headers().clone();
         strip_hop_by_hop_response_headers(&mut response_headers);
+        strip_entity_headers_for_rebuilt_body(&mut response_headers);
         let mut builder = axum::response::Response::builder().status(status);
         for (key, value) in &response_headers {
             builder = builder.header(key, value);
@@ -1879,7 +1880,7 @@ async fn handle_codex_chat_to_responses_transform(
         return handle_codex_chat_error_response(response, ctx, state, status).await;
     }
 
-    if is_stream || response.is_sse() {
+    if response.is_sse() || (is_stream && !response.is_json()) {
         let content_type = response.content_type().map(str::to_owned);
         let stream = payload_capture::capture_stream(
             response.bytes_stream(),
@@ -1980,7 +1981,6 @@ async fn handle_codex_chat_to_responses_transform(
         return Ok((headers, body).into_response());
     }
 
-    let _connection_guard = connection_guard;
     let body_timeout =
         if ctx.app_config.auto_failover_enabled && ctx.app_config.non_streaming_timeout > 0 {
             std::time::Duration::from_secs(ctx.app_config.non_streaming_timeout as u64)
@@ -2018,6 +2018,17 @@ async fn handle_codex_chat_to_responses_transform(
             ));
         }
     };
+    if is_stream {
+        let events =
+            super::providers::streaming_codex_chat::responses_sse_events_from_chat_completion(
+                &chat_response,
+                tool_context,
+            )?;
+        let stream = futures::stream::iter(events.into_iter().map(Ok::<Bytes, std::io::Error>));
+        let stream = record_responses_sse_stream(stream, state.codex_chat_history.clone());
+        return build_codex_bridge_sse_response(stream, ctx, state, status, connection_guard);
+    }
+    let _connection_guard = connection_guard;
     let mut responses_response = transform_codex_chat::chat_completion_to_response_with_context(
         chat_response,
         &tool_context,
@@ -2147,13 +2158,7 @@ async fn handle_codex_anthropic_to_responses_transform(
         );
         let sse_stream =
             create_responses_sse_stream_from_anthropic_with_context(stream, codex_tool_context);
-        return build_codex_anthropic_sse_response(
-            sse_stream,
-            ctx,
-            state,
-            status,
-            connection_guard,
-        );
+        return build_codex_bridge_sse_response(sse_stream, ctx, state, status, connection_guard);
     }
 
     let body_timeout =
@@ -2195,13 +2200,7 @@ async fn handle_codex_anthropic_to_responses_transform(
         let events =
             responses_sse_events_from_anthropic_message(&anthropic_response, codex_tool_context);
         let sse_stream = futures::stream::iter(events.into_iter().map(Ok::<Bytes, std::io::Error>));
-        return build_codex_anthropic_sse_response(
-            sse_stream,
-            ctx,
-            state,
-            status,
-            connection_guard,
-        );
+        return build_codex_bridge_sse_response(sse_stream, ctx, state, status, connection_guard);
     }
 
     let _connection_guard = connection_guard;
@@ -2289,7 +2288,7 @@ async fn handle_codex_anthropic_to_responses_transform(
         })
 }
 
-fn build_codex_anthropic_sse_response(
+fn build_codex_bridge_sse_response(
     sse_stream: impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
     ctx: &RequestContext,
     state: &ProxyState,
@@ -2317,7 +2316,7 @@ fn build_codex_anthropic_sse_response(
             move |events, first_token_ms| {
                 let usage = TokenUsage::from_codex_stream_events_auto(&events).unwrap_or_default();
                 if !usage.has_billable_tokens() {
-                    log::debug!("[Codex] Anthropic streaming response usage is all-zero or missing, skipping usage recording");
+                    log::debug!("[Codex] Bridge streaming response usage is all-zero or missing, skipping usage recording");
                     return;
                 }
                 let model = usage
@@ -2980,7 +2979,7 @@ fn body_diagnostics_suffix(headers: &axum::http::HeaderMap, body: &str) -> Strin
 /// 从 SSE chunk 的 error 字段提取可报告的错误消息。占位形状（空对象、空消息、
 /// false、空字符串等，常见于 OpenAI 兼容网关每 chunk 附带的 error 字段）返回
 /// None——不应据此判定整条流失败（否则会把成功流误杀成 422，C12/C2234 目标人群）。
-fn error_event_message(error: &Value) -> Option<String> {
+pub(crate) fn error_event_message(error: &Value) -> Option<String> {
     if let Some(msg) = error.get("message").and_then(|m| m.as_str()) {
         return (!msg.is_empty()).then(|| msg.to_string());
     }
@@ -4244,5 +4243,105 @@ data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\"}}\n
         assert_eq!(body["error"]["provider"], "HCAI");
         assert_eq!(body["error"]["model"], "gpt-5.5");
         assert_eq!(body["error"]["endpoint"], "/responses");
+    }
+
+    #[tokio::test]
+    async fn review_native_sse_rebuild_removes_upstream_content_length() {
+        use crate::proxy::{
+            failover_switch::FailoverSwitchManager,
+            provider_router::ProviderRouter,
+            providers::{
+                codex_chat_history::CodexChatHistoryStore, gemini_shadow::GeminiShadowStore,
+            },
+            server::ProxyState,
+            types::{ProxyConfig, ProxyStatus},
+        };
+        use std::collections::HashMap;
+        use tokio::sync::RwLock;
+        let db = Arc::new(crate::database::Database::memory().unwrap());
+        let p = crate::provider::Provider::with_id(
+            "review-provider".into(),
+            "review".into(),
+            serde_json::json!({"base_url":"https://third.example/v1"}),
+            None,
+        );
+        db.save_provider("codex", &p).unwrap();
+        db.set_current_provider("codex", &p.id).unwrap();
+        let state = ProxyState {
+            db: db.clone(),
+            config: Arc::new(RwLock::new(ProxyConfig::default())),
+            status: Arc::new(RwLock::new(ProxyStatus::default())),
+            start_time: Arc::new(RwLock::new(None)),
+            current_providers: Arc::new(RwLock::new(HashMap::new())),
+            provider_router: Arc::new(ProviderRouter::new(db.clone())),
+            gemini_shadow: Arc::new(GeminiShadowStore::default()),
+            codex_chat_history: Arc::new(CodexChatHistoryStore::default()),
+            app_handle: None,
+            failover_manager: Arc::new(FailoverSwitchManager::new(db)),
+        };
+        let ctx = super::RequestContext::new(
+            &state,
+            &serde_json::json!({"model":"qwen"}),
+            &axum::http::HeaderMap::new(),
+            crate::app_config::AppType::Codex,
+            "Codex",
+            "codex",
+        )
+        .await
+        .unwrap();
+        let context = super::transform_codex_responses::prepare_request(
+            serde_json::json!({"model":"qwen","input":"hi"}),
+            &p,
+            Some("qwen"),
+        )
+        .unwrap()
+        .context;
+        let raw="event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n";
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("content-type", "text/event-stream".parse().unwrap());
+        headers.insert("content-length", raw.len().to_string().parse().unwrap());
+        let response = super::super::hyper_client::ProxyResponse::buffered(
+            axum::http::StatusCode::OK,
+            headers,
+            Bytes::from_static(raw.as_bytes()),
+        );
+        let out = super::handle_codex_native_responses_transform(
+            response, &ctx, &state, true, None, context,
+        )
+        .await
+        .unwrap();
+        assert!(out.headers().get("content-length").is_none());
+        assert!(
+            axum::body::to_bytes(out.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .len()
+                > 0
+        );
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("content-type", "application/json".parse().unwrap());
+        let body = serde_json::json!({"id":"json", "model":"qwen", "choices":[{"message":{"content":"答案"},"finish_reason":"stop"}]});
+        let response = super::super::hyper_client::ProxyResponse::buffered(
+            axum::http::StatusCode::OK,
+            headers,
+            Bytes::from(body.to_string()),
+        );
+        let out = super::handle_codex_chat_to_responses_transform(
+            response,
+            &ctx,
+            &state,
+            true,
+            None,
+            super::transform_codex_chat::CodexToolContext::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.headers()["content-type"], "text/event-stream");
+        let body = axum::body::to_bytes(out.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let wire = std::str::from_utf8(&body).unwrap();
+        assert!(wire.contains("event: response.output_text.delta"));
+        assert!(wire.contains("答案"));
     }
 }

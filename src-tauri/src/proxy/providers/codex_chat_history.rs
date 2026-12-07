@@ -168,7 +168,13 @@ impl CodexChatHistoryStore {
                     new_items.push(item);
                 }
                 Some(item_type) if is_call_output_item_type(item_type) => {
-                    if let Some(group) = restore_group.take().filter(|group| !group.is_empty()) {
+                    let restores_this_output = response_item_call_id(&item)
+                        .is_some_and(|id| restore_group_ids.contains(&id));
+                    if let Some(group) = restores_this_output
+                        .then(|| restore_group.take())
+                        .flatten()
+                        .filter(|group| !group.is_empty())
+                    {
                         for (call_id, cached_item) in group {
                             seen_call_ids.insert(call_id);
                             new_items.push(cached_item);
@@ -481,7 +487,7 @@ async fn inspect_sse_block(
                     .await;
             }
         }
-        Some("response.completed") => {
+        Some("response.completed" | "response.incomplete") => {
             if let Some(response) = value.get("response") {
                 history.record_response(response).await;
             }
@@ -961,5 +967,18 @@ mod tests {
             .cached_session_tools(&format!("evict_{}", MAX_CACHED_TOOL_PROFILES - 1))
             .await
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn review_restore_group_precedes_only_its_matching_output() {
+        let history = CodexChatHistoryStore::default();
+        history.record_response(&json!({"id":"r","output":[{"type":"function_call","call_id":"current","name":"exec","arguments":"{}"}]})).await;
+        let mut body = json!({"previous_response_id":"r","input":[{"type":"function_call_output","call_id":"older","output":"old"},
+            {"role":"user","content":"keep this ordering"},{"type":"function_call_output","call_id":"current","output":"new"}]});
+        assert_eq!(history.enrich_request(&mut body).await, 1);
+        assert_eq!(body["input"][0]["call_id"], "older");
+        assert_eq!(body["input"][1]["role"], "user");
+        assert_eq!(body["input"][2]["type"], "function_call");
+        assert_eq!(body["input"][3]["call_id"], "current");
     }
 }

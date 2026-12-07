@@ -2,9 +2,7 @@
 
 use super::codex_responses_sse as sse;
 use super::{
-    codex_chat_common::{
-        extract_reasoning_field_text, split_leading_think_block, strip_leading_think_open_tag,
-    },
+    codex_chat_common::{extract_reasoning_field_text, strip_leading_think_open_tag},
     transform_codex_chat::{
         chat_usage_to_responses_usage, custom_tool_input_from_chat_arguments,
         response_id_from_chat_id, response_status_from_finish_reason,
@@ -49,6 +47,7 @@ enum InlineThinkMode {
 struct InlineThinkState {
     mode: InlineThinkMode,
     buffer: String,
+    trim_separator: bool,
 }
 
 #[derive(Debug, Default)]
@@ -117,9 +116,19 @@ impl ChatToResponsesState {
 
     fn handle_chat_chunk(&mut self, chunk: &Value) -> Vec<Bytes> {
         let mut events = Vec::new();
-
-        if let Some(id) = chunk.get("id").and_then(|v| v.as_str()) {
-            self.response_id = response_id_from_chat_id(Some(id));
+        if self.completed {
+            return events;
+        }
+        // Once response.created was emitted, its identity must remain stable even
+        // when a gateway supplies a late ID or trailing empty placeholders.
+        if !self.response_started {
+            if let Some(id) = chunk
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+            {
+                self.response_id = response_id_from_chat_id(Some(id));
+            }
         }
         if let Some(model) = chunk.get("model").and_then(|v| v.as_str()) {
             if !model.is_empty() {
@@ -156,6 +165,14 @@ impl ChatToResponsesState {
                 }
             }
 
+            if let Some(refusal) = delta
+                .get("refusal")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                events.extend(self.push_content_delta(refusal));
+            }
+
             if let Some(tool_calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                 events.extend(self.flush_inline_think_at_boundary());
                 let reasoning_for_tool_call = self.current_reasoning_text();
@@ -169,7 +186,14 @@ impl ChatToResponsesState {
         }
 
         if let Some(finish_reason) = choice.get("finish_reason").and_then(|v| v.as_str()) {
-            self.finish_reason = Some(finish_reason.to_string());
+            if !finish_reason.trim().is_empty()
+                && !matches!(
+                    self.finish_reason.as_deref(),
+                    Some("length" | "content_filter")
+                )
+            {
+                self.finish_reason = Some(finish_reason.to_string());
+            }
         }
 
         events
@@ -178,8 +202,17 @@ impl ChatToResponsesState {
     fn push_content_delta(&mut self, delta: &str) -> Vec<Bytes> {
         match self.inline_think.mode {
             InlineThinkMode::Text => {
+                let delta = if self.inline_think.trim_separator {
+                    let text = delta.trim_start_matches(['\r', '\n', '\t', ' ']);
+                    self.inline_think.trim_separator = text.is_empty();
+                    text
+                } else {
+                    delta
+                };
                 let mut events = self.finalize_reasoning();
-                events.extend(self.push_text_delta(delta));
+                if !delta.is_empty() {
+                    events.extend(self.push_text_delta(delta));
+                }
                 events
             }
             InlineThinkMode::Detecting => {
@@ -188,6 +221,9 @@ impl ChatToResponsesState {
                     ThinkPrefixDecision::NeedMore => Vec::new(),
                     ThinkPrefixDecision::Reasoning => {
                         self.inline_think.mode = InlineThinkMode::Reasoning;
+                        self.inline_think.buffer =
+                            strip_leading_think_open_tag(&self.inline_think.buffer)
+                                .unwrap_or_default();
                         self.drain_complete_inline_think()
                     }
                     ThinkPrefixDecision::Text => {
@@ -207,23 +243,34 @@ impl ChatToResponsesState {
     }
 
     fn drain_complete_inline_think(&mut self) -> Vec<Bytes> {
-        let Some((reasoning, answer)) = split_leading_think_block(&self.inline_think.buffer) else {
-            return Vec::new();
-        };
-
-        self.inline_think.mode = InlineThinkMode::Text;
-        self.inline_think.buffer.clear();
-
-        let mut events = Vec::new();
-        if !reasoning.is_empty() {
-            events.extend(self.push_reasoning_delta(&reasoning));
+        if let Some(close) = self.inline_think.buffer.find("</think>") {
+            let reasoning = self.inline_think.buffer[..close].trim_end().to_string();
+            let answer = self.inline_think.buffer[close + "</think>".len()..]
+                .trim_start_matches(['\r', '\n', '\t', ' '])
+                .to_string();
+            self.inline_think.mode = InlineThinkMode::Text;
+            self.inline_think.trim_separator = answer.is_empty();
+            self.inline_think.buffer.clear();
+            let mut events = self.push_reasoning_delta(&reasoning);
             events.extend(self.finalize_reasoning());
+            if !answer.is_empty() {
+                events.extend(self.push_text_delta(&answer));
+            }
+            return events;
         }
-        if !answer.is_empty() {
-            events.extend(self.push_text_delta(&answer));
+        // Keep only a tag-sized UTF-8-safe tail; long thinking phases must keep
+        // sending reasoning deltas instead of tripping the downstream idle timer.
+        let mut end = self
+            .inline_think
+            .buffer
+            .len()
+            .saturating_sub("</think>".len());
+        while !self.inline_think.buffer.is_char_boundary(end) {
+            end -= 1;
         }
-
-        events
+        let text = self.inline_think.buffer[..end].to_string();
+        self.inline_think.buffer.drain(..end);
+        self.push_reasoning_delta(&text)
     }
 
     fn flush_inline_think_at_boundary(&mut self) -> Vec<Bytes> {
@@ -243,26 +290,9 @@ impl ChatToResponsesState {
             InlineThinkMode::Reasoning => {
                 let buffered = std::mem::take(&mut self.inline_think.buffer);
                 self.inline_think.mode = InlineThinkMode::Text;
-                if let Some((reasoning, answer)) = split_leading_think_block(&buffered) {
-                    let mut events = Vec::new();
-                    if !reasoning.is_empty() {
-                        events.extend(self.push_reasoning_delta(&reasoning));
-                        events.extend(self.finalize_reasoning());
-                    }
-                    if !answer.is_empty() {
-                        events.extend(self.push_text_delta(&answer));
-                    }
-                    return events;
-                }
-
-                let reasoning = strip_leading_think_open_tag(&buffered).unwrap_or(buffered);
-                if reasoning.is_empty() {
-                    Vec::new()
-                } else {
-                    let mut events = self.push_reasoning_delta(&reasoning);
-                    events.extend(self.finalize_reasoning());
-                    events
-                }
+                let mut events = self.push_reasoning_delta(buffered.trim_end());
+                events.extend(self.finalize_reasoning());
+                events
             }
         }
     }
@@ -283,6 +313,9 @@ impl ChatToResponsesState {
 
     fn push_reasoning_delta(&mut self, delta: &str) -> Vec<Bytes> {
         let mut events = Vec::new();
+        if self.reasoning.done || delta.is_empty() {
+            return events;
+        }
 
         if !self.reasoning.added {
             let output_index = self.next_output_index();
@@ -381,11 +414,11 @@ impl ChatToResponsesState {
             .get("name")
             .and_then(|v| v.as_str())
             .map(str::to_string);
-        let args_delta = function
-            .get("arguments")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+        let args_delta = match function.get("arguments") {
+            Some(Value::String(text)) => text.clone(),
+            Some(value) if !value.is_null() => value.to_string(),
+            _ => String::new(),
+        };
 
         let mut output_index = None;
         let mut item_id = String::new();
@@ -423,7 +456,10 @@ impl ChatToResponsesState {
         let is_custom_tool = self.tool_context.is_custom_tool_chat_name(&current_name);
         let mut events = Vec::new();
 
-        if !args_delta.is_empty() && !is_custom_tool {
+        if !args_delta.is_empty()
+            && !is_custom_tool
+            && !self.tool_context.is_tool_search_chat_name(&current_name)
+        {
             if let Some(output_index) = output_index {
                 events.push(sse::function_call_arguments_delta(
                     output_index,
@@ -450,7 +486,7 @@ impl ChatToResponsesState {
                 self.next_tool_index_to_add += 1;
                 continue;
             }
-            if state.call_id.is_empty() || state.name.is_empty() {
+            if state.call_id.is_empty() || state.name.trim().is_empty() {
                 break;
             }
 
@@ -480,6 +516,7 @@ impl ChatToResponsesState {
 
             if !state.arguments.is_empty()
                 && !self.tool_context.is_custom_tool_chat_name(&state.name)
+                && !self.tool_context.is_tool_search_chat_name(&state.name)
             {
                 events.push(sse::function_call_arguments_delta(
                     assigned,
@@ -566,7 +603,7 @@ impl ChatToResponsesState {
 
         let mut response = self.base_response(status, self.completed_output_items());
         if status == "incomplete" {
-            response["incomplete_details"] = json!({ "reason": "max_output_tokens" });
+            response["incomplete_details"] = json!({ "reason": if self.finish_reason.as_deref() == Some("content_filter") { "content_filter" } else { "max_output_tokens" } });
         }
 
         events.push(sse::response_completed(&response));
@@ -686,8 +723,12 @@ impl ChatToResponsesState {
                 continue;
             };
             let output_index = state.output_index.unwrap_or(0);
-            let arguments = canonicalize_tool_arguments_str(&state.arguments);
             let is_custom_tool = self.tool_context.is_custom_tool_chat_name(&state.name);
+            let arguments = if is_custom_tool && state.arguments.trim().is_empty() {
+                String::new()
+            } else {
+                canonicalize_tool_arguments_str(&state.arguments)
+            };
             let item = response_tool_call_item_from_chat_name(
                 &state.item_id,
                 "completed",
@@ -714,7 +755,7 @@ impl ChatToResponsesState {
                     &state.item_id,
                     &input,
                 ));
-            } else {
+            } else if !self.tool_context.is_tool_search_chat_name(&state.name) {
                 events.push(sse::function_call_arguments_done(
                     output_index,
                     &state.item_id,
@@ -798,6 +839,41 @@ fn leading_think_prefix_decision(buffer: &str) -> ThinkPrefixDecision {
     ThinkPrefixDecision::Text
 }
 
+/// A gateway may ignore stream:true and return one Chat JSON completion. Feed
+/// it through the same state machine so the client still receives Responses SSE.
+pub(crate) fn responses_sse_events_from_chat_completion(
+    body: &Value,
+    tool_context: CodexToolContext,
+) -> Result<Vec<Bytes>, crate::proxy::ProxyError> {
+    let mut state = ChatToResponsesState::with_tool_context(tool_context);
+    let choice = body.pointer("/choices/0").ok_or_else(|| {
+        crate::proxy::ProxyError::TransformError("No choices in chat response".into())
+    })?;
+    let mut delta = choice.get("message").cloned().ok_or_else(|| {
+        crate::proxy::ProxyError::TransformError("No message in chat choice".into())
+    })?;
+    if let Some(parts) = delta.get("content").and_then(Value::as_array) {
+        let text: String = parts
+            .iter()
+            .filter_map(|part| {
+                part.get("text")
+                    .or_else(|| part.get("refusal"))
+                    .and_then(Value::as_str)
+            })
+            .collect();
+        delta["content"] = json!(text);
+    }
+    if let Some(function) = delta.get("function_call").cloned() {
+        delta["tool_calls"] =
+            json!([{"id":"call_0", "index":0, "type":"function", "function":function}]);
+    }
+    let mut chunk = body.clone();
+    chunk["choices"] = json!([{"delta":delta, "finish_reason":choice.get("finish_reason")}]);
+    let mut events = state.handle_chat_chunk(&chunk);
+    events.extend(state.finalize());
+    Ok(events)
+}
+
 /// Create a stream that converts Chat Completions SSE chunks into Responses SSE events.
 #[allow(dead_code)]
 pub fn create_responses_sse_stream_from_chat<E: std::error::Error + Send + 'static>(
@@ -830,49 +906,13 @@ pub fn create_responses_sse_stream_from_chat_with_context<E: std::error::Error +
                             continue;
                         }
 
-                        let mut event_name: Option<String> = None;
-                        let mut data_parts: Vec<String> = Vec::new();
-                        for line in block.lines() {
-                            if let Some(event) = strip_sse_field(line, "event") {
-                                event_name = Some(event.trim().to_string());
-                            }
-                            if let Some(data) = strip_sse_field(line, "data") {
-                                data_parts.push(data.to_string());
-                            }
-                        }
-
-                        if data_parts.is_empty() {
-                            continue;
-                        }
-
-                        let data = data_parts.join("\n");
-                        if data.trim() == "[DONE]" {
-                            for event in state.finalize() {
-                                yield Ok(event);
-                            }
-                            continue;
-                        }
-
-                        let chunk: Value = match serde_json::from_str(&data) {
-                            Ok(value) => value,
-                            Err(_) => continue,
-                        };
-
-                        if event_name.as_deref() == Some("error") || chunk.get("error").is_some() {
-                            let (message, error_type) = extract_chat_sse_error(&chunk);
-                            yield Ok(state.failed_event(message, error_type));
-                            stream_failed = true;
-                            break;
-                        }
-
-                        for event in state.handle_chat_chunk(&chunk) {
+                        for event in process_chat_sse_block(&mut state, &block) {
                             yield Ok(event);
                         }
+                        if state.completed { break; }
                     }
 
-                    if stream_failed {
-                        break;
-                    }
+                    if state.completed { break; }
                 }
                 Err(e) => {
                     yield Ok(state.failed_event(
@@ -885,6 +925,12 @@ pub fn create_responses_sse_stream_from_chat_with_context<E: std::error::Error +
             }
         }
 
+        if !utf8_remainder.is_empty() {
+            buffer.push_str(&String::from_utf8_lossy(&utf8_remainder));
+        }
+        if !stream_failed && !state.completed && !buffer.trim().is_empty() {
+            for event in process_chat_sse_block(&mut state, &buffer) { yield Ok(event); }
+        }
         if !stream_failed {
             if state.completed || state.finish_reason.is_some() {
                 for event in state.finalize() {
@@ -903,6 +949,48 @@ pub fn create_responses_sse_stream_from_chat_with_context<E: std::error::Error +
             }
         }
     }
+}
+
+fn process_chat_sse_block(state: &mut ChatToResponsesState, block: &str) -> Vec<Bytes> {
+    if state.completed {
+        return Vec::new();
+    }
+    let mut event_name: Option<String> = None;
+    let mut data_parts: Vec<String> = Vec::new();
+    for line in block.lines() {
+        if let Some(event) = strip_sse_field(line, "event") {
+            event_name = Some(event.trim().to_string());
+        }
+        if let Some(data) = strip_sse_field(line, "data") {
+            data_parts.push(data.to_string());
+        }
+    }
+
+    if data_parts.is_empty() {
+        return Vec::new();
+    }
+
+    let data = data_parts.join("\n");
+    if data.trim() == "[DONE]" {
+        return state.finalize();
+    }
+
+    let chunk: Value = match serde_json::from_str(&data) {
+        Ok(value) => value,
+        Err(_) => return Vec::new(),
+    };
+
+    if event_name.as_deref() == Some("error")
+        || chunk
+            .get("error")
+            .and_then(crate::proxy::handlers::error_event_message)
+            .is_some()
+    {
+        let (message, error_type) = extract_chat_sse_error(&chunk);
+        return vec![state.failed_event(message, error_type)];
+    }
+
+    state.handle_chat_chunk(&chunk)
 }
 
 fn extract_chat_sse_error(value: &Value) -> (String, Option<String>) {
@@ -1197,7 +1285,7 @@ mod tests {
         ])
         .await;
 
-        assert!(output.contains("event: response.completed"));
+        assert!(output.contains("event: response.incomplete"));
         assert!(output.contains("\"status\":\"incomplete\""));
         assert!(!output.contains("event: response.failed"));
     }
@@ -1516,7 +1604,7 @@ mod tests {
         ])
         .await;
 
-        assert!(output.contains("event: response.completed"));
+        assert!(output.contains("event: response.incomplete"));
         assert!(output.contains("\"status\":\"incomplete\""));
         assert!(output.contains("\"incomplete_details\":{\"reason\":\"max_output_tokens\"}"));
         assert!(!output.contains("event: response.failed"));
@@ -1560,5 +1648,111 @@ mod tests {
         assert!(output.contains("quota exceeded"));
         assert!(output.contains("rate_limit_exceeded"));
         assert!(!output.contains("event: response.completed"));
+    }
+
+    #[test]
+    fn review_inline_think_streams_incrementally_across_utf8_and_tag_boundaries() {
+        let mut state = ChatToResponsesState::default();
+        let first=state.handle_chat_chunk(&json!({"choices":[{"delta":{"content":"<think>逐步分析这个很长的问题，一步一步计算"}}]}));
+        assert!(first.iter().any(|b| std::str::from_utf8(b)
+            .unwrap()
+            .contains("reasoning_summary_text.delta")));
+        state.handle_chat_chunk(&json!({"choices":[{"delta":{"content":"</thi"}}]}));
+        state.handle_chat_chunk(
+            &json!({"choices":[{"delta":{"content":"nk>\n答案"},"finish_reason":"stop"}]}),
+        );
+        state.finalize();
+        assert_eq!(state.reasoning.text, "逐步分析这个很长的问题，一步一步计算");
+        assert_eq!(state.text.text, "答案");
+    }
+
+    #[test]
+    fn review_chat_state_keeps_identity_terminal_reason_and_closed_reasoning_stable() {
+        let mut state = ChatToResponsesState::default();
+        state.handle_chat_chunk(
+            &json!({"id":"", "choices":[{"delta":{"reasoning_content":"why"}}]}),
+        );
+        state.handle_chat_chunk(&json!({"id":"late", "choices":[{"delta":{"content":"answer"},"finish_reason":"length"}]}));
+        state.handle_chat_chunk(&json!({"id":"", "choices":[{"delta":{"reasoning_content":"too late"},"finish_reason":""}]}));
+        state.handle_chat_chunk(&json!({"choices":[{"delta":{},"finish_reason":"stop"}]}));
+        assert_eq!(state.response_id, "resp_ccswitch");
+        assert_eq!(state.finish_reason.as_deref(), Some("length"));
+        assert_eq!(state.reasoning.text, "why");
+        let events = state.finalize();
+        assert!(std::str::from_utf8(events.last().unwrap())
+            .unwrap()
+            .contains("event: response.incomplete"));
+        assert!(
+            process_chat_sse_block(&mut state, "event: error\ndata: {\"error\":\"late\"}")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn review_chat_placeholder_errors_and_unterminated_sse_tail() {
+        for error in [Value::Null, json!(false), json!({})] {
+            let chunk = json!({"id":"c", "error":error,"choices":[{"delta":{"refusal":"拒绝"},"finish_reason":"content_filter"}],"usage":{"prompt_tokens":2,"completion_tokens":1}});
+            let wire = format!("data: {chunk}");
+            // Split at every byte, including through Chinese UTF-8 sequences.
+            let chunks = wire
+                .as_bytes()
+                .iter()
+                .map(|b| Ok::<_, std::io::Error>(Bytes::copy_from_slice(&[*b])))
+                .collect::<Vec<_>>();
+            let stream = create_responses_sse_stream_from_chat(futures::stream::iter(chunks));
+            tokio::pin!(stream);
+            let mut out = String::new();
+            while let Some(chunk) = stream.next().await {
+                out.push_str(std::str::from_utf8(&chunk.unwrap()).unwrap());
+            }
+            assert!(out.contains("拒绝"));
+            assert!(out.contains("event: response.incomplete"));
+            assert!(out.contains("\"reason\":\"content_filter\""));
+            assert!(!out.contains("response.failed"));
+        }
+    }
+
+    #[test]
+    fn review_chat_tool_search_and_empty_custom_inputs_keep_native_events() {
+        let context = super::super::transform_codex_chat::build_codex_tool_context_from_request(
+            &json!({"tools":[{"type":"tool_search"},{"type":"custom","name":"apply_patch"}]}),
+        );
+        let search = context.chat_name_for_response_function("tool_search", None);
+        let mut state = ChatToResponsesState::with_tool_context(context.clone());
+        state.handle_chat_chunk(&json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"s","function":{"name":search,"arguments":{"query":"test"}}}]},"finish_reason":"tool_calls"}]}));
+        let events = state.finalize();
+        let item = &state.output_items[0].1;
+        assert_eq!(item["type"], "tool_search_call");
+        assert!(item["id"].as_str().unwrap().starts_with("tsc_"));
+        assert_eq!(item["arguments"], json!({"query":"test"}));
+        assert!(!events.iter().any(|b| std::str::from_utf8(b)
+            .unwrap()
+            .contains("function_call_arguments")));
+        let custom = context.chat_name_for_response_function("apply_patch", None);
+        let mut state = ChatToResponsesState::with_tool_context(context);
+        state.handle_chat_chunk(&json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"p","function":{"name":custom,"arguments":""}}]},"finish_reason":"tool_calls"}]}));
+        state.finalize();
+        assert_eq!(state.output_items[0].1["input"], "");
+    }
+
+    #[test]
+    fn review_json_chat_completion_becomes_responses_sse() {
+        let body = json!({"id":"json", "model":"m", "choices":[{"message":{"content":"答案"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}});
+        let events =
+            responses_sse_events_from_chat_completion(&body, CodexToolContext::default()).unwrap();
+        let wire: String = events
+            .iter()
+            .map(|b| std::str::from_utf8(b).unwrap())
+            .collect();
+        assert!(wire.contains("event: response.output_text.delta"));
+        assert!(wire.contains("答案"));
+        assert!(wire.contains("event: response.completed"));
+    }
+
+    #[tokio::test]
+    async fn review_done_ends_stream_before_late_error() {
+        let out=collect(vec!["data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\nevent: error\ndata: {\"error\":\"late\"}\n\n"]).await;
+        assert_eq!(out.matches("event: response.completed").count(), 1);
+        assert!(!out.contains("response.failed"));
     }
 }
