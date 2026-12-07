@@ -581,6 +581,7 @@ fn extract_patch_text(value: &Value, nested_json_depth: usize) -> Option<String>
 struct ApplyPatchStreamState {
     item_ids: HashSet<String>,
     buffered_inputs: HashMap<String, String>,
+    buffered_events: Vec<(String, Bytes)>,
 }
 
 pub(crate) fn create_apply_patch_input_sanitize_sse_stream<E>(
@@ -610,6 +611,9 @@ where
                     }
                 }
                 Err(e) => {
+                    for (_, event) in std::mem::take(&mut state.buffered_events) {
+                        yield Ok(event);
+                    }
                     yield Err(std::io::Error::other(e.to_string()));
                     return;
                 }
@@ -624,6 +628,9 @@ where
             for bytes in sanitize_sse_block(&tail, &mut state) {
                 yield Ok(bytes);
             }
+        }
+        for (_, event) in state.buffered_events {
+            yield Ok(event);
         }
     }
 }
@@ -646,7 +653,12 @@ fn sanitize_sse_block(block: &str, state: &mut ApplyPatchStreamState) -> Vec<Byt
 
     let data = data_parts.join("\n");
     if data.trim() == "[DONE]" {
-        return vec![Bytes::from(format!("{block}\n\n"))];
+        let mut out: Vec<_> = std::mem::take(&mut state.buffered_events)
+            .into_iter()
+            .map(|(_, event)| event)
+            .collect();
+        out.push(Bytes::from(format!("{block}\n\n")));
+        return out;
     }
 
     let mut event: Value = match serde_json::from_str(&data) {
@@ -664,7 +676,7 @@ fn sanitize_sse_block(block: &str, state: &mut ApplyPatchStreamState) -> Vec<Byt
         .and_then(Value::as_str)
         .map(str::to_string);
 
-    sanitize_value(&mut event, &mut state.item_ids);
+    let mut changed = sanitize_value(&mut event, &mut state.item_ids);
 
     if event_type == "response.custom_tool_call_input.delta" {
         if let Some(item_id) = item_id.as_deref() {
@@ -676,6 +688,9 @@ fn sanitize_sse_block(block: &str, state: &mut ApplyPatchStreamState) -> Vec<Byt
                         .or_default()
                         .push_str(delta);
                 }
+                state
+                    .buffered_events
+                    .push((item_id.to_string(), Bytes::from(format!("{block}\n\n"))));
                 return Vec::new();
             }
         }
@@ -685,7 +700,15 @@ fn sanitize_sse_block(block: &str, state: &mut ApplyPatchStreamState) -> Vec<Byt
         if let Some(item_id) = item_id.as_deref() {
             if state.item_ids.contains(item_id) {
                 let buffered = state.buffered_inputs.remove(item_id);
-                let had_buffer = buffered.is_some();
+                let mut original_events = Vec::new();
+                state.buffered_events.retain(|(id, bytes)| {
+                    if id == item_id {
+                        original_events.push(bytes.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
                 let input = event
                     .get("input")
                     .and_then(Value::as_str)
@@ -693,33 +716,51 @@ fn sanitize_sse_block(block: &str, state: &mut ApplyPatchStreamState) -> Vec<Byt
                     .map(str::to_string)
                     .or(buffered);
                 if let Some(input) = input {
-                    if let Some(patch) = normalized_patch_text(&input) {
-                        event["input"] = json!(patch.clone());
-                        if had_buffer {
-                            let output_index =
-                                event.get("output_index").cloned().unwrap_or(json!(0));
-                            return vec![
-                                sse_event_bytes(
-                                    "response.custom_tool_call_input.delta",
-                                    json!({
-                                        "type": "response.custom_tool_call_input.delta",
-                                        "item_id": item_id,
-                                        "output_index": output_index,
-                                        "delta": patch,
-                                    }),
-                                ),
-                                sse_event_bytes(event_name.unwrap_or(&event_type), event),
-                            ];
+                    let patch = normalized_patch_text(&input).unwrap_or(input);
+                    changed |= event.get("input").and_then(Value::as_str) != Some(patch.as_str());
+                    event["input"] = json!(patch.clone());
+                    if !original_events.is_empty() {
+                        // Failed normalization must replay the original chunks, including
+                        // malformed/fenced input, rather than silently deleting a call.
+                        if normalized_patch_text(&patch).is_some() {
+                            original_events = vec![sse_event_bytes(
+                                "response.custom_tool_call_input.delta",
+                                json!({"type":"response.custom_tool_call_input.delta",
+                                    "item_id":item_id, "output_index":event.get("output_index").cloned().unwrap_or(json!(0)),
+                                    "delta":patch}),
+                            )];
                         }
-                        return vec![sse_event_bytes(event_name.unwrap_or(&event_type), event)];
+                        original_events.push(if changed {
+                            sse_event_bytes(event_name.unwrap_or(&event_type), event)
+                        } else {
+                            Bytes::from(format!("{block}\n\n"))
+                        });
+                        return original_events;
                     }
                 }
             }
         }
     }
 
-    let sanitized = serde_json::to_string(&event).unwrap_or(data);
-    vec![sse_event_text(event_name, &sanitized)]
+    let mut out = Vec::new();
+    if matches!(
+        event_type.as_str(),
+        "response.completed" | "response.incomplete" | "response.failed"
+    ) {
+        out.extend(
+            std::mem::take(&mut state.buffered_events)
+                .into_iter()
+                .map(|(_, event)| event),
+        );
+        state.buffered_inputs.clear();
+    }
+    out.push(if changed {
+        let sanitized = serde_json::to_string(&event).unwrap_or(data);
+        sse_event_text(event_name, &sanitized)
+    } else {
+        Bytes::from(format!("{block}\n\n"))
+    });
+    out
 }
 
 fn sse_event_bytes(event_name: &str, data: Value) -> Bytes {
@@ -1085,5 +1126,43 @@ mod tests {
         assert!(output.contains("\"delta\":\"*** Begin Patch\\n"));
         assert!(output.contains("\"input\":\"*** Begin Patch\\n"));
         assert!(!output.contains("{\\\"patch\\\""));
+    }
+
+    #[tokio::test]
+    async fn review_patch_buffer_preserves_malformed_input_and_eof() {
+        use futures::StreamExt;
+        for done in [true, false] {
+            let input = "```diff\nmalformed patch\n```";
+            let added = json!({"type":"response.output_item.added","item":{"type":"custom_tool_call","name":"apply_patch","id":"ctc_1"}});
+            let delta = json!({"type":"response.custom_tool_call_input.delta","item_id":"ctc_1","output_index":0,"delta":input});
+            let mut wire = format!("data: {added}\n\ndata: {delta}\n\n");
+            if done {
+                wire.push_str(&format!("data: {}\n\n", json!({"type":"response.custom_tool_call_input.done","item_id":"ctc_1","input":""})));
+            }
+            let stream =
+                create_apply_patch_input_sanitize_sse_stream(futures::stream::iter(vec![Ok::<
+                    _,
+                    std::io::Error,
+                >(
+                    Bytes::from(wire),
+                )]));
+            tokio::pin!(stream);
+            let mut result = String::new();
+            while let Some(chunk) = stream.next().await {
+                result.push_str(std::str::from_utf8(&chunk.unwrap()).unwrap());
+            }
+            assert!(
+                result.contains(&format!("data: {delta}\n\n")),
+                "original delta must survive"
+            );
+            if done {
+                let events: Vec<Value> = result
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("data: "))
+                    .filter_map(|s| serde_json::from_str(s).ok())
+                    .collect();
+                assert_eq!(events.last().unwrap()["input"], input);
+            }
+        }
     }
 }
