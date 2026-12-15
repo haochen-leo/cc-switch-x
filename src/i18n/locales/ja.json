@@ -1659,7 +1659,10 @@
     "reasoningSectionHint": "プリセットの供給元は自動的に設定され、カスタム供給元は名前/URL から自動推論されます。自動識別が正しくない場合のみ手動で上書きしてください。",
     "advancedSectionHint": "上流フォーマット、モデルマッピング、思考能力、カスタム User-Agent の設定を含みます。Chat Completions プロトコルを使用するプロバイダーはルーティング引き継ぎの有効化が必要です。",
     "noCommonConfigToApply": "共通設定スニペットが空か、書き込む内容がありません",
-    "catalogColumnImage": "画像"
+    "catalogColumnImage": "画像",
+    "catalogModelRequired": "モデルマッピング {{row}} 行目の「実際のリクエストモデル」を入力してください",
+    "catalogModelRequiredNamed": "モデルマッピング {{row}} 行目（{{name}}）の「実際のリクエストモデル」を入力してください",
+    "catalogModelDuplicate": "モデルマッピング {{row}} 行目の「実際のリクエストモデル」が重複しています: {{model}}"
   },
   "geminiConfig": {
     "envFile": "環境変数 (.env)",

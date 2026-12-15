@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   ensureCodexChatReasoningDefaults,
   normalizeCodexCatalogModelsForSave,
+  validateCodexCatalogModelsForSave,
 } from "@/components/providers/forms/ProviderForm";
 import { mapCodexCatalogModelForForm } from "@/components/providers/forms/hooks/useCodexConfigState";
 
@@ -140,5 +141,51 @@ describe("ProviderForm Codex catalog helpers", () => {
         { model: "glm-5.2", reasoningLevels: [" high ", "max"] },
       ]),
     ).toEqual([{ model: "glm-5.2", reasoningLevels: ["high", "max"] }]);
+  });
+
+  it("validates Codex catalog rows before save", () => {
+    // Completely empty row is ignored; valid rows pass.
+    expect(
+      validateCodexCatalogModelsForSave([
+        { model: "gpt-5.6-luna", displayName: "gpt-5.6-luna" },
+        { model: "", displayName: "" },
+        { model: "gpt-5.6-sol", displayName: "gpt-6.1-sol" },
+      ]),
+    ).toBeNull();
+
+    // Row with displayName filled but model missing is rejected.
+    expect(
+      validateCodexCatalogModelsForSave([
+        { model: "gpt-5.6-luna", displayName: "gpt-5.6-luna" },
+        { model: "   ", displayName: "gpt-6.2-sol" },
+      ]),
+    ).toEqual({
+      kind: "missing_model",
+      rowIndex: 1,
+      displayName: "gpt-6.2-sol",
+    });
+
+    // Row with other non-empty field (e.g. contextWindow) but model missing is rejected.
+    expect(
+      validateCodexCatalogModelsForSave([
+        { model: "", displayName: "", contextWindow: "128000" },
+      ]),
+    ).toEqual({
+      kind: "missing_model",
+      rowIndex: 0,
+      displayName: undefined,
+    });
+
+    // Duplicate actual request model is rejected.
+    expect(
+      validateCodexCatalogModelsForSave([
+        { model: "gpt-5.6-sol", displayName: "gpt-6.1-sol" },
+        { model: " gpt-5.6-sol ", displayName: "gpt-6.2-sol" },
+      ]),
+    ).toEqual({
+      kind: "duplicate_model",
+      rowIndex: 1,
+      model: "gpt-5.6-sol",
+    });
   });
 });

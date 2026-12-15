@@ -85,7 +85,11 @@ import { BasicFormFields } from "./BasicFormFields";
 import { ClaudeFormFields } from "./ClaudeFormFields";
 import { ClaudeDesktopProviderForm } from "./ClaudeDesktopProviderForm";
 import { GrokBuildProviderForm } from "./GrokBuildProviderForm";
-import { CodexFormFields } from "./CodexFormFields";
+import {
+  CodexFormFields,
+  validateCodexCatalogModelsForSave,
+} from "./CodexFormFields";
+export { validateCodexCatalogModelsForSave };
 import { GeminiFormFields } from "./GeminiFormFields";
 import { AgyProviderForm } from "./AgyProviderForm";
 import { McodeProviderForm } from "./McodeProviderForm";
@@ -1567,6 +1571,43 @@ function ProviderFormFull({
         toast.error(
           t("omo.invalidJson", {
             defaultValue: "Other Fields contains invalid JSON",
+          }),
+        );
+        return;
+      }
+    }
+
+    // Codex 模型映射：B 类（漏填实际请求模型或重复会被归一化静默丢弃，必须保存前拦截）
+    if (
+      appId === "codex" &&
+      category !== "official" &&
+      !isCodexAggregateProvider
+    ) {
+      const catalogError =
+        validateCodexCatalogModelsForSave(codexCatalogModels);
+      if (catalogError?.kind === "missing_model") {
+        toast.error(
+          catalogError.displayName
+            ? t("codexConfig.catalogModelRequiredNamed", {
+                row: catalogError.rowIndex + 1,
+                name: catalogError.displayName,
+                defaultValue:
+                  "模型映射第 {{row}} 行（{{name}}）请填写“实际请求模型”",
+              })
+            : t("codexConfig.catalogModelRequired", {
+                row: catalogError.rowIndex + 1,
+                defaultValue: "模型映射第 {{row}} 行请填写“实际请求模型”",
+              }),
+        );
+        return;
+      }
+      if (catalogError?.kind === "duplicate_model") {
+        toast.error(
+          t("codexConfig.catalogModelDuplicate", {
+            row: catalogError.rowIndex + 1,
+            model: catalogError.model,
+            defaultValue:
+              "模型映射第 {{row}} 行的“实际请求模型”重复：{{model}}",
           }),
         );
         return;

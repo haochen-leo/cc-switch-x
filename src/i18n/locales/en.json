@@ -1659,7 +1659,10 @@
     "reasoningSectionHint": "Preset providers are configured automatically; custom providers are inferred from name/URL. Override manually only when auto-detection is wrong.",
     "advancedSectionHint": "Includes upstream format, model mapping, reasoning overrides and custom User-Agent. Providers using the Chat Completions protocol require routing takeover to be enabled.",
     "noCommonConfigToApply": "The common config snippet is empty or contains nothing to write",
-    "catalogColumnImage": "Image"
+    "catalogColumnImage": "Image",
+    "catalogModelRequired": "Row {{row}} in Model Mapping is missing the Actual Request Model",
+    "catalogModelRequiredNamed": "Row {{row}} ({{name}}) in Model Mapping is missing the Actual Request Model",
+    "catalogModelDuplicate": "Duplicate Actual Request Model in Model Mapping row {{row}}: {{model}}"
   },
   "geminiConfig": {
     "envFile": "Environment Variables (.env)",

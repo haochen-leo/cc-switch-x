@@ -158,13 +158,62 @@ interface CodexFormFieldsProps {
   onLocalProxyBodyOverrideChange: (value: string) => void;
 }
 
-type CodexCatalogRow = CodexCatalogModel & { rowId: string };
+type CodexCatalogRow = CodexCatalogModel & {
+  rowId: string;
+  /** Newly added empty rows mirror Column 1 (displayName) into Column 2 (model) until Column 2 is edited manually. */
+  syncModelFromDisplayName: boolean;
+};
+
+export type CodexCatalogValidationError =
+  | { kind: "missing_model"; rowIndex: number; displayName?: string }
+  | { kind: "duplicate_model"; rowIndex: number; model: string };
+
+export const hasCodexCatalogRowContent = (item: CodexCatalogModel): boolean =>
+  Boolean(
+    item.displayName?.trim() ||
+      String(item.contextWindow ?? "").trim() ||
+      item.inputModalities?.some((m) => typeof m === "string" && m.trim()) ||
+      item.reasoningLevels?.some((l) => typeof l === "string" && l.trim()) ||
+      item.defaultReasoningLevel?.trim(),
+  );
+
+export const validateCodexCatalogModelsForSave = (
+  models: CodexCatalogModel[],
+): CodexCatalogValidationError | null => {
+  const seen = new Set<string>();
+  for (let i = 0; i < models.length; i++) {
+    const item = models[i];
+    const model = item.model.trim();
+    if (!model) {
+      if (hasCodexCatalogRowContent(item)) {
+        return {
+          kind: "missing_model",
+          rowIndex: i,
+          displayName: item.displayName?.trim() || undefined,
+        };
+      }
+      continue;
+    }
+    if (seen.has(model)) {
+      return {
+        kind: "duplicate_model",
+        rowIndex: i,
+        model,
+      };
+    }
+    seen.add(model);
+  }
+  return null;
+};
 
 function createCatalogRow(seed?: Partial<CodexCatalogModel>): CodexCatalogRow {
+  const model = seed?.model ?? "";
+  const displayName = seed?.displayName ?? "";
   return {
     rowId: crypto.randomUUID(),
-    model: seed?.model ?? "",
-    displayName: seed?.displayName ?? "",
+    syncModelFromDisplayName: !model.trim() && !displayName.trim(),
+    model,
+    displayName,
     contextWindow: seed?.contextWindow ?? "",
     // Carry native-profile overrides verbatim (not user-editable in the row UI,
     // but must survive load->save so the official catalog fidelity is kept).
@@ -527,12 +576,16 @@ export function CodexFormFields({
     lastSentModelsRef.current = catalogModels;
   }, [catalogModels]);
 
-  // 子 → 父：rowId 是视图层概念，不应进入持久化数据；剥离后再回传。
+  // 子 → 父：rowId / syncModelFromDisplayName 是视图层概念，不应进入持久化数据；剥离后再回传。
   // 注意：依赖数组不包含 catalogModels，避免父→子更新触发子→父回调形成循环。
   useEffect(() => {
     if (!onCatalogModelsChange) return;
     const next: CodexCatalogModel[] = catalogRows.map(
-      ({ rowId: _rowId, ...rest }) => rest,
+      ({
+        rowId: _rowId,
+        syncModelFromDisplayName: _syncModelFromDisplayName,
+        ...rest
+      }) => rest,
     );
     // 只有当数据真的变化时才通知父组件
     if (catalogRowsMatchModels(catalogRows, lastSentModelsRef.current)) return;
@@ -652,13 +705,61 @@ export function CodexFormFields({
   }, [onCatalogModelsChange]);
 
   const handleUpdateCatalogRow = useCallback(
-    (index: number, patch: Partial<CodexCatalogModel>) => {
+    (index: number, patch: Partial<Omit<CodexCatalogRow, "rowId">>) => {
       setCatalogRows((current) =>
         current.map((row, i) => (i === index ? { ...row, ...patch } : row)),
       );
     },
     [],
   );
+
+  const handleCatalogDisplayNameChange = useCallback(
+    (index: number, value: string) => {
+      setCatalogRows((current) =>
+        current.map((row, i) =>
+          i === index
+            ? {
+                ...row,
+                displayName: value,
+                ...(row.syncModelFromDisplayName ? { model: value } : {}),
+              }
+            : row,
+        ),
+      );
+    },
+    [],
+  );
+
+  const handleCatalogModelChange = useCallback(
+    (index: number, value: string) => {
+      setCatalogRows((current) =>
+        current.map((row, i) =>
+          i === index
+            ? {
+                ...row,
+                model: value,
+                syncModelFromDisplayName: false,
+              }
+            : row,
+        ),
+      );
+    },
+    [],
+  );
+
+  const duplicateCatalogModels = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const row of catalogRows) {
+      const id = row.model.trim();
+      if (!id) continue;
+      counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+    const duplicates = new Set<string>();
+    for (const [id, count] of counts) {
+      if (count > 1) duplicates.add(id);
+    }
+    return duplicates;
+  }, [catalogRows]);
 
   const handleRemoveCatalogRow = useCallback((index: number) => {
     setCatalogRows((current) => current.filter((_, i) => i !== index));
@@ -1277,141 +1378,161 @@ export function CodexFormFields({
                       )}
                     </div>
 
-                    {catalogRows.map((row, index) => (
-                      <div
-                        key={row.rowId}
-                        className={cn(
-                          "grid grid-cols-1 gap-2",
-                          catalogReadOnly
-                            ? "md:grid-cols-[1fr_1fr_140px]"
-                            : "md:grid-cols-[1fr_1fr_140px_104px_1fr_36px]",
-                        )}
-                      >
-                        <Input
-                          value={row.displayName ?? ""}
-                          onChange={(event) =>
-                            handleUpdateCatalogRow(index, {
-                              displayName: event.target.value,
-                            })
-                          }
-                          placeholder={t(
-                            "codexConfig.catalogDisplayNamePlaceholder",
-                            {
-                              defaultValue: "例如: DeepSeek V4 Flash",
-                            },
+                    {catalogRows.map((row, index) => {
+                      const trimmedModel = row.model.trim();
+                      const isModelMissing =
+                        !trimmedModel && hasCodexCatalogRowContent(row);
+                      const isModelDuplicate = Boolean(
+                        trimmedModel &&
+                          duplicateCatalogModels.has(trimmedModel),
+                      );
+                      const hasModelError =
+                        !catalogReadOnly &&
+                        (isModelMissing || isModelDuplicate);
+                      return (
+                        <div
+                          key={row.rowId}
+                          className={cn(
+                            "grid grid-cols-1 gap-2",
+                            catalogReadOnly
+                              ? "md:grid-cols-[1fr_1fr_140px]"
+                              : "md:grid-cols-[1fr_1fr_140px_104px_1fr_36px]",
                           )}
-                          aria-label={t("codexConfig.catalogColumnDisplay", {
-                            defaultValue: "菜单显示名",
-                          })}
-                          disabled={catalogReadOnly}
-                        />
-                        <div className="flex gap-1">
+                        >
                           <Input
-                            value={row.model}
+                            value={row.displayName ?? ""}
+                            onChange={(event) =>
+                              handleCatalogDisplayNameChange(
+                                index,
+                                event.target.value,
+                              )
+                            }
+                            placeholder={t(
+                              "codexConfig.catalogDisplayNamePlaceholder",
+                              {
+                                defaultValue: "例如: DeepSeek V4 Flash",
+                              },
+                            )}
+                            aria-label={t("codexConfig.catalogColumnDisplay", {
+                              defaultValue: "菜单显示名",
+                            })}
+                            disabled={catalogReadOnly}
+                          />
+                          <div className="flex gap-1">
+                            <Input
+                              value={row.model}
+                              onChange={(event) =>
+                                handleCatalogModelChange(
+                                  index,
+                                  event.target.value,
+                                )
+                              }
+                              placeholder={t(
+                                "codexConfig.catalogModelPlaceholder",
+                                {
+                                  defaultValue: "例如: deepseek-v4-flash",
+                                },
+                              )}
+                              aria-label={t("codexConfig.catalogColumnModel", {
+                                defaultValue: "实际请求模型",
+                              })}
+                              aria-invalid={hasModelError || undefined}
+                              className={cn(
+                                "flex-1",
+                                hasModelError && "border-destructive",
+                              )}
+                              disabled={catalogReadOnly}
+                            />
+                            {!catalogReadOnly && fetchedModels.length > 0 && (
+                              <ModelDropdown
+                                models={fetchedModels}
+                                onSelect={(id) =>
+                                  handleUpdateCatalogRow(index, {
+                                    model: id,
+                                    displayName: row.displayName?.trim()
+                                      ? row.displayName
+                                      : id,
+                                    syncModelFromDisplayName: false,
+                                  })
+                                }
+                              />
+                            )}
+                          </div>
+                          <Input
+                            type="number"
+                            min={1}
+                            inputMode="numeric"
+                            value={row.contextWindow ?? ""}
                             onChange={(event) =>
                               handleUpdateCatalogRow(index, {
-                                model: event.target.value,
+                                contextWindow: event.target.value.replace(
+                                  /[^\d]/g,
+                                  "",
+                                ),
                               })
                             }
                             placeholder={t(
-                              "codexConfig.catalogModelPlaceholder",
+                              "codexConfig.contextWindowPlaceholder",
                               {
-                                defaultValue: "例如: deepseek-v4-flash",
+                                defaultValue: "例如: 128000",
                               },
                             )}
-                            aria-label={t("codexConfig.catalogColumnModel", {
-                              defaultValue: "实际请求模型",
+                            aria-label={t("codexConfig.catalogColumnContext", {
+                              defaultValue: "上下文窗口",
                             })}
-                            className="flex-1"
                             disabled={catalogReadOnly}
                           />
-                          {!catalogReadOnly && fetchedModels.length > 0 && (
-                            <ModelDropdown
-                              models={fetchedModels}
-                              onSelect={(id) =>
-                                handleUpdateCatalogRow(index, {
-                                  model: id,
-                                  displayName: row.displayName?.trim()
-                                    ? row.displayName
-                                    : id,
-                                })
-                              }
-                            />
+                          {!catalogReadOnly && (
+                            <>
+                              <ModelImageSupportSelect
+                                value={getImageSupportFromModalities(
+                                  row.inputModalities,
+                                )}
+                                onChange={(support) =>
+                                  handleUpdateCatalogRow(index, {
+                                    inputModalities:
+                                      withImageSupportInModalities(
+                                        row.inputModalities,
+                                        support,
+                                      ),
+                                  })
+                                }
+                                disabled={!row.model.trim()}
+                                ariaLabel={t("codexConfig.catalogColumnImage", {
+                                  defaultValue: "图片",
+                                })}
+                              />
+                              <ReasoningLevelsEditor
+                                levels={row.reasoningLevels}
+                                defaultLevel={row.defaultReasoningLevel}
+                                onLevelsChange={(levels) =>
+                                  handleUpdateCatalogRow(index, {
+                                    reasoningLevels: levels,
+                                  })
+                                }
+                                onDefaultLevelChange={(level) =>
+                                  handleUpdateCatalogRow(index, {
+                                    defaultReasoningLevel: level,
+                                  })
+                                }
+                              />
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon"
+                                className="h-9 w-9 text-muted-foreground hover:text-destructive"
+                                onClick={() => handleRemoveCatalogRow(index)}
+                                title={t("common.delete", {
+                                  defaultValue: "删除",
+                                })}
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </Button>
+                            </>
                           )}
                         </div>
-                        <Input
-                          type="number"
-                          min={1}
-                          inputMode="numeric"
-                          value={row.contextWindow ?? ""}
-                          onChange={(event) =>
-                            handleUpdateCatalogRow(index, {
-                              contextWindow: event.target.value.replace(
-                                /[^\d]/g,
-                                "",
-                              ),
-                            })
-                          }
-                          placeholder={t(
-                            "codexConfig.contextWindowPlaceholder",
-                            {
-                              defaultValue: "例如: 128000",
-                            },
-                          )}
-                          aria-label={t("codexConfig.catalogColumnContext", {
-                            defaultValue: "上下文窗口",
-                          })}
-                          disabled={catalogReadOnly}
-                        />
-                        {!catalogReadOnly && (
-                          <>
-                            <ModelImageSupportSelect
-                              value={getImageSupportFromModalities(
-                                row.inputModalities,
-                              )}
-                              onChange={(support) =>
-                                handleUpdateCatalogRow(index, {
-                                  inputModalities: withImageSupportInModalities(
-                                    row.inputModalities,
-                                    support,
-                                  ),
-                                })
-                              }
-                              disabled={!row.model.trim()}
-                              ariaLabel={t("codexConfig.catalogColumnImage", {
-                                defaultValue: "图片",
-                              })}
-                            />
-                            <ReasoningLevelsEditor
-                              levels={row.reasoningLevels}
-                              defaultLevel={row.defaultReasoningLevel}
-                              onLevelsChange={(levels) =>
-                                handleUpdateCatalogRow(index, {
-                                  reasoningLevels: levels,
-                                })
-                              }
-                              onDefaultLevelChange={(level) =>
-                                handleUpdateCatalogRow(index, {
-                                  defaultReasoningLevel: level,
-                                })
-                              }
-                            />
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon"
-                              className="h-9 w-9 text-muted-foreground hover:text-destructive"
-                              onClick={() => handleRemoveCatalogRow(index)}
-                              title={t("common.delete", {
-                                defaultValue: "删除",
-                              })}
-                            >
-                              <Trash2 className="h-4 w-4" />
-                            </Button>
-                          </>
-                        )}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
