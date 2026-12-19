@@ -2061,21 +2061,11 @@ impl RequestForwarder {
         } else {
             mapped_body
         };
-        // xAI may receive a client-only subagent SKU. Its configured model is
-        // the fallback, while catalog-approved mapped models remain untouched.
-        let codex_native_responses_upstream_model =
-            if super::providers::provider_needs_xai_responses_sanitize(provider) {
-                super::providers::codex_provider_upstream_model(provider)
-            } else {
-                None
-            }
-            .or_else(|| {
-                request_body
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .filter(|m| !m.is_empty())
-                    .map(str::to_string)
-            });
+        let body_overrides = provider
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.local_proxy_request_overrides.as_ref())
+            .filter(|_| !is_copilot);
         let is_codex_native_responses = should_transform_codex_native_responses(
             app_type,
             endpoint,
@@ -2084,11 +2074,8 @@ impl RequestForwarder {
         );
         let mut codex_responses_transform = None;
         if is_codex_native_responses {
-            let prepared = super::providers::transform_codex_responses::prepare_request(
-                request_body,
-                provider,
-                codex_native_responses_upstream_model.as_deref(),
-            )?;
+            let prepared =
+                prepare_native_responses_request(request_body, provider, body_overrides)?;
             request_body = prepared.body;
             codex_responses_transform = Some(prepared.context);
         }
@@ -2120,15 +2107,9 @@ impl RequestForwarder {
         // 过滤私有参数（以 `_` 开头的字段），防止内部信息泄露到上游
         // 默认使用空白名单，过滤所有 _ 前缀字段
         let mut filtered_body = prepare_upstream_request_body(request_body);
-        if !is_copilot {
-            if let Some(overrides) = provider
-                .meta
-                .as_ref()
-                .and_then(|meta| meta.local_proxy_request_overrides.as_ref())
-            {
-                if apply_local_proxy_body_overrides(&mut filtered_body, overrides) {
-                    filtered_body = prepare_upstream_request_body(filtered_body);
-                }
+        if let Some(overrides) = body_overrides {
+            if apply_local_proxy_body_overrides(&mut filtered_body, overrides) {
+                filtered_body = prepare_upstream_request_body(filtered_body);
             }
         }
 
@@ -4304,6 +4285,38 @@ fn summarize_text_for_log(text: &str, max_chars: usize) -> String {
     format!("{truncated}...")
 }
 
+fn prepare_native_responses_request(
+    mut body: Value,
+    provider: &Provider,
+    overrides: Option<&LocalProxyRequestOverrides>,
+) -> Result<super::providers::transform_codex_responses::PreparedRequest, ProxyError> {
+    // 工具降级不可逆，必须在第一次转换前按覆盖后的模型确定请求和响应策略。
+    // 其余覆盖仍在出站过滤后统一合并，避免改变工具、媒体与私有字段的处理顺序。
+    if let Some(model) = overrides
+        .and_then(|o| o.body.as_ref())
+        .and_then(|patch| patch.get("model"))
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())
+    {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("model".into(), Value::String(model.to_owned()));
+        }
+    }
+    // xAI 对客户端专用 SKU 仍使用供应商配置作为回退模型。
+    let model = if super::providers::provider_needs_xai_responses_sanitize(provider) {
+        super::providers::codex_provider_upstream_model(provider)
+    } else {
+        None
+    }
+    .or_else(|| {
+        body.get("model")
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
+    });
+    super::providers::transform_codex_responses::prepare_request(body, provider, model.as_deref())
+}
+
 fn apply_local_proxy_body_overrides(
     body: &mut Value,
     overrides: &LocalProxyRequestOverrides,
@@ -4923,6 +4936,74 @@ mod tests {
             serde_json::to_string(&prepared).unwrap(),
             r#"{"a":2,"tools":[{"name":"lookup","parameters":{"properties":{"_id":{"type":"string"},"a":{"type":"string"},"b":{"type":"number"}},"type":"object"}}],"z":1}"#
         );
+    }
+
+    #[tokio::test]
+    async fn native_responses_model_override_matches_direct_request_and_response() {
+        use crate::proxy::providers::transform_codex_responses::{
+            finalize_request, transform_response, transform_response_stream,
+        };
+        use futures::StreamExt;
+        let provider = Provider::with_id(
+            "relay".into(),
+            "Relay".into(),
+            json!({"base_url":"https://relay.example/v1"}),
+            None,
+        );
+        let convert = |model: &str, target: Option<&str>| {
+            let overrides = target.map(|target| LocalProxyRequestOverrides {
+                headers: HashMap::new(),
+                body: Some(json!({"model":target})),
+            });
+            let prepared = prepare_native_responses_request(
+                json!({
+                    "model":model,"input":"hi","tools":[{"type":"tool_search","execution":"client"}]
+                }),
+                &provider,
+                overrides.as_ref(),
+            )
+            .unwrap();
+            let mut body = prepare_upstream_request_body(prepared.body);
+            if let Some(patch) = &overrides {
+                apply_local_proxy_body_overrides(&mut body, patch);
+            }
+            let result = finalize_request(prepared.context, body).unwrap();
+            let item = json!({"type":"function_call","name":"tool_search","call_id":"call_a","id":"fc_a","arguments":"{}"});
+            let mut response = json!({"output":[item]});
+            transform_response(&mut response, &result.context);
+            let event = json!({"type":"response.output_item.done", "item":item});
+            let bytes = Bytes::from(format!(
+                "event: response.output_item.done\ndata: {event}\n\n"
+            ));
+            let stream = Box::pin(futures::stream::iter([Ok(bytes)]));
+            async move {
+                let mut stream = transform_response_stream(stream, result.context.clone());
+                let mut output = Vec::new();
+                while let Some(chunk) = stream.next().await {
+                    output.extend_from_slice(&chunk.unwrap());
+                }
+                (
+                    result.body,
+                    result.context.dialect,
+                    response,
+                    String::from_utf8(output).unwrap(),
+                )
+            }
+        };
+        for (original, target, tool, output) in [
+            ("gpt-6-sol", "qwen3.8-max", "function", "tool_search_call"),
+            ("qwen3.8-max", "gpt-6-sol", "tool_search", "function_call"),
+        ] {
+            let result = convert(original, Some(target)).await;
+            assert_eq!(result, convert(target, None).await);
+            assert!(
+                result.3.contains(&format!(r#""type":"{output}""#)),
+                "{}",
+                result.3
+            );
+            assert_eq!(result.0["tools"][0]["type"], tool);
+            assert_eq!(result.2["output"][0]["type"], output);
+        }
     }
 
     #[test]
