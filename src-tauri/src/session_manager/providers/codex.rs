@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::codex_config::{get_codex_config_dir, read_codex_config_text};
+use crate::codex_rollout_file;
 use crate::codex_state_db::codex_state_db_paths;
 use crate::session_manager::{SessionMessage, SessionMeta};
 
@@ -63,7 +64,7 @@ fn scan_sessions_in_roots_with_titles(
     }
 
     let mut sessions = Vec::new();
-    for path in files {
+    for path in codex_rollout_file::dedupe_siblings(files) {
         if let Some(meta) = parse_session_with_titles(&path, thread_titles) {
             sessions.push(meta);
         }
@@ -202,15 +203,12 @@ fn load_thread_titles_from_db(db_path: &Path) -> HashMap<String, String> {
 }
 
 pub fn load_messages(path: &Path) -> Result<Vec<SessionMessage>, String> {
-    let file = File::open(path).map_err(|e| format!("Failed to open session file: {e}"))?;
-    let reader = BufReader::new(file);
+    let reader = codex_rollout_file::open_reader(path)
+        .map_err(|e| format!("Failed to open session file: {e}"))?;
     let mut messages = Vec::new();
 
     for line in reader.lines() {
-        let line = match line {
-            Ok(value) => value,
-            Err(_) => continue,
-        };
+        let line = line.map_err(|e| format!("Failed to read Codex session: {e}"))?;
         let value: Value = match serde_json::from_str(&line) {
             Ok(parsed) => parsed,
             Err(_) => continue,
@@ -269,22 +267,33 @@ pub fn load_messages(path: &Path) -> Result<Vec<SessionMessage>, String> {
 }
 
 pub fn delete_session(_root: &Path, path: &Path, session_id: &str) -> Result<bool, String> {
-    let meta = parse_session(path)
-        .ok_or_else(|| format!("Failed to parse Codex session metadata: {}", path.display()))?;
-
-    if meta.session_id != session_id {
-        return Err(format!(
-            "Codex session ID mismatch: expected {session_id}, found {}",
-            meta.session_id
-        ));
+    // 压缩和解压时两种形态可能并存，删除前逐份核对，避免误删同名的其他会话。
+    let sibling = codex_rollout_file::sibling(path).filter(|p| p.exists());
+    let paths = std::iter::once(path).chain(sibling.as_deref());
+    for candidate in paths.clone() {
+        let meta = parse_session(candidate).ok_or_else(|| {
+            format!(
+                "Failed to parse Codex session metadata: {}",
+                candidate.display()
+            )
+        })?;
+        if meta.session_id != session_id {
+            return Err(format!(
+                "Codex session ID mismatch: expected {session_id}, found {}",
+                meta.session_id
+            ));
+        }
     }
-
-    std::fs::remove_file(path).map_err(|e| {
-        format!(
-            "Failed to delete Codex session file {}: {e}",
-            path.display()
-        )
-    })?;
+    for candidate in paths {
+        if let Err(error) = std::fs::remove_file(candidate) {
+            if candidate == path || error.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!(
+                    "Failed to delete Codex session file {}: {error}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
 
     Ok(true)
 }
@@ -297,7 +306,24 @@ fn parse_session_with_titles(
     path: &Path,
     thread_titles: &HashMap<String, String>,
 ) -> Option<SessionMeta> {
-    let (head, tail) = read_head_tail_lines(path, 10, 30).ok()?;
+    // 压缩文件无法直接定位到末尾。列表只读头部，用 Codex 保留的 mtime 排序。
+    let (head, tail, fallback_last_active) = if codex_rollout_file::is_compressed(path) {
+        let head = codex_rollout_file::open_reader(path)
+            .ok()?
+            .lines()
+            .take(10)
+            .map_while(Result::ok)
+            .collect();
+        let modified = std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|duration| i64::try_from(duration.as_millis()).ok());
+        (head, Vec::new(), modified)
+    } else {
+        let (head, tail) = read_head_tail_lines(path, 10, 30).ok()?;
+        (head, tail, None)
+    };
 
     let mut session_id: Option<String> = None;
     let mut project_dir: Option<String> = None;
@@ -386,6 +412,7 @@ fn parse_session_with_titles(
         }
     }
 
+    let last_active_at = last_active_at.or(fallback_last_active);
     let session_id = session_id.or_else(|| infer_session_id_from_filename(path));
     let session_id = session_id?;
 
@@ -515,7 +542,7 @@ fn collect_jsonl_files(root: &Path, files: &mut Vec<PathBuf>) {
         let path = entry.path();
         if path.is_dir() {
             collect_jsonl_files(&path, files);
-        } else if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+        } else if codex_rollout_file::is_rollout_file(&path) {
             files.push(path);
         }
     }
@@ -582,6 +609,115 @@ mod tests {
             .expect("delete session");
 
         assert!(!path.exists());
+    }
+
+    /// 把普通 rollout 压成 Codex 的 `.jsonl.zst`（单帧 zstd）并删掉原文件，返回压缩后的路径。
+    fn compress_like_codex(plain: &Path) -> PathBuf {
+        let compressed = PathBuf::from(format!("{}.zst", plain.display()));
+        let bytes = std::fs::read(plain).expect("read plain");
+        let encoded = zstd::stream::encode_all(bytes.as_slice(), 3).expect("encode");
+        std::fs::write(&compressed, encoded).expect("write zst");
+        std::fs::remove_file(plain).expect("remove plain");
+        compressed
+    }
+
+    fn set_mtime(path: &Path, time: std::time::SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open")
+            .set_times(std::fs::FileTimes::new().set_modified(time))
+            .expect("set mtime");
+    }
+
+    #[test]
+    fn scan_lists_compressed_sessions_with_mtime_as_last_active() {
+        let temp = tempdir().expect("tempdir");
+        let root = temp.path().join("sessions");
+        std::fs::create_dir_all(&root).expect("dir");
+        let plain = root.join("rollout-2026-03-06T21-50-12-zst-id.jsonl");
+        write_codex_session(&plain, "zst-id", "Compressed session");
+        let compressed = compress_like_codex(&plain);
+        let mtime = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        set_mtime(&compressed, mtime);
+
+        let sessions = scan_sessions_in_roots(&[root]);
+        assert_eq!(sessions.len(), 1);
+        let meta = &sessions[0];
+        assert_eq!(meta.session_id, "zst-id");
+        assert_eq!(meta.title.as_deref(), Some("Compressed session"));
+        assert_eq!(meta.project_dir.as_deref(), Some("/tmp/project"));
+        assert_eq!(meta.last_active_at, Some(1_800_000_000_000));
+        assert_eq!(meta.summary, None);
+        assert_eq!(
+            meta.source_path.as_deref(),
+            Some(compressed.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn scan_shows_one_session_when_plain_and_compressed_coexist() {
+        let temp = tempdir().expect("tempdir");
+        let root = temp.path().join("sessions");
+        std::fs::create_dir_all(&root).expect("dir");
+        let plain = root.join("rollout-both-id.jsonl");
+        write_codex_session(&plain, "both-id", "Both forms");
+        let bytes = std::fs::read(&plain).expect("read");
+        let compressed = compress_like_codex(&plain);
+        std::fs::write(&plain, bytes).expect("restore plain");
+
+        let sessions = scan_sessions_in_roots(&[root]);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            sessions[0].source_path.as_deref(),
+            Some(plain.to_string_lossy().as_ref())
+        );
+        assert!(compressed.exists());
+    }
+
+    #[test]
+    fn load_messages_reads_compressed_rollout_identically() {
+        let temp = tempdir().unwrap();
+        let plain = temp.path().join("rollout-check.jsonl");
+        write_codex_session(&plain, "session", "hello");
+        let compressed = compress_like_codex(&plain);
+        let messages = load_messages(&compressed).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "hello");
+        assert_eq!(
+            super::super::super::load_messages("codex", plain.to_str().unwrap()).unwrap()[0]
+                .content,
+            "hello"
+        );
+    }
+
+    #[test]
+    fn delete_session_checks_both_ids_before_removing_either_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout-mismatch.jsonl");
+        write_codex_session(&path, "old", "old");
+        let compressed = compress_like_codex(&path);
+        write_codex_session(&path, "new", "new");
+        assert!(delete_session(dir.path(), &path, "new").is_err());
+        assert!(path.exists() && compressed.exists());
+    }
+
+    #[test]
+    fn delete_session_removes_compressed_and_sibling() {
+        let temp = tempdir().expect("tempdir");
+        let id = "019cc369-bd7c-7891-b371-7b20b4fe0b18";
+        let plain = temp
+            .path()
+            .join(format!("rollout-2026-03-06T21-50-12-{id}.jsonl"));
+        write_codex_session(&plain, id, "hello");
+        let bytes = std::fs::read(&plain).expect("read");
+        let compressed = compress_like_codex(&plain);
+        std::fs::write(&plain, bytes).expect("restore plain");
+
+        delete_session(temp.path(), &compressed, id).expect("delete session");
+
+        assert!(!compressed.exists());
+        assert!(!plain.exists());
     }
 
     #[test]

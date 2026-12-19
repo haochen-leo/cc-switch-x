@@ -97,6 +97,16 @@ pub fn scan_sessions() -> Vec<SessionMeta> {
     sessions
 }
 
+// 历史列表打开后 Codex 可能压缩或恢复了同一个 rollout，删除前仍需走原有根目录校验。
+fn codex_source_or_sibling<'a>(provider_id: &str, source: &'a Path) -> std::borrow::Cow<'a, Path> {
+    if provider_id == "codex" && !source.exists() {
+        if let Some(path) = crate::codex_rollout_file::sibling(source).filter(|p| p.exists()) {
+            return std::borrow::Cow::Owned(path);
+        }
+    }
+    std::borrow::Cow::Borrowed(source)
+}
+
 pub fn load_messages(provider_id: &str, source_path: &str) -> Result<Vec<SessionMessage>, String> {
     if provider_id == "mcode" {
         return mcode::load_messages(source_path);
@@ -109,7 +119,8 @@ pub fn load_messages(provider_id: &str, source_path: &str) -> Result<Vec<Session
         return hermes::load_messages_sqlite(source_path);
     }
 
-    let path = Path::new(source_path);
+    let source = codex_source_or_sibling(provider_id, Path::new(source_path));
+    let path = source.as_ref();
     match provider_id {
         "codex" => codex::load_messages(path),
         "claude" => claude::load_messages(path),
@@ -162,7 +173,8 @@ fn delete_session_with_roots(
     source_path: &Path,
     roots: &[PathBuf],
 ) -> Result<bool, String> {
-    let validated_source = canonicalize_existing_path(source_path, "session source")?;
+    let source_path = codex_source_or_sibling(provider_id, source_path);
+    let validated_source = canonicalize_existing_path(&source_path, "session source")?;
 
     let mut saw_existing_root = false;
     for root in roots {
@@ -305,6 +317,32 @@ mod tests {
 
         assert!(deleted);
         assert!(!source.exists());
+    }
+
+    #[test]
+    fn codex_list_path_survives_compression_but_still_checks_the_allowed_root() {
+        let root = tempdir().unwrap();
+        let other = tempdir().unwrap();
+        let path = root.path().join("session.jsonl");
+        let compressed = crate::codex_rollout_file::sibling(&path).unwrap();
+        write_codex_session(&path, "old-list");
+        crate::codex_rollout_file::write_rollout(&compressed, &std::fs::read(&path).unwrap())
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            load_messages("codex", path.to_str().unwrap())
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            delete_session_with_roots("codex", "old-list", &path, &[other.path().into()]).is_err()
+        );
+        assert!(compressed.exists());
+        assert!(
+            delete_session_with_roots("codex", "old-list", &path, &[root.path().into()]).unwrap()
+        );
+        assert!(!compressed.exists());
     }
 
     #[test]

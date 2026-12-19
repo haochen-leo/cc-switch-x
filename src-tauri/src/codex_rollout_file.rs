@@ -6,9 +6,10 @@
 //! 先解压回 `.jsonl` 再追加。会话管理、用量导入、历史分桶迁移都经这里读写，
 //! 两种形态对它们透明。
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::config::atomic_write;
 use crate::error::AppError;
@@ -34,6 +35,29 @@ pub fn is_compressed(path: &Path) -> bool {
 /// 是否为 rollout 文件（`*.jsonl` 或 `*.jsonl.zst`），只看扩展名。
 pub fn is_rollout_file(path: &Path) -> bool {
     path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") || is_compressed(path)
+}
+
+/// 去掉 `.zst` 后的普通形态路径；普通路径原样返回。
+pub fn logical_path(path: &Path) -> PathBuf {
+    match file_name(path)
+        .filter(|_| is_compressed(path))
+        .and_then(|name| name.strip_suffix(COMPRESSED_SUFFIX))
+    {
+        Some(plain) => path.with_file_name(plain),
+        None => path.to_path_buf(),
+    }
+}
+
+/// 另一种形态的路径：`x.jsonl` ↔ `x.jsonl.zst`。不是 rollout 文件时返回 `None`。
+pub fn sibling(path: &Path) -> Option<PathBuf> {
+    if is_compressed(path) {
+        return Some(logical_path(path));
+    }
+    if !is_rollout_file(path) {
+        return None;
+    }
+    let name = file_name(path)?;
+    Some(path.with_file_name(format!("{name}{COMPRESSED_SUFFIX}")))
 }
 
 /// 按行读取，压缩文件透明解压。
@@ -92,6 +116,29 @@ pub fn write_rollout(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
     Ok(())
 }
 
+/// 逻辑文件名（去掉 `.zst`）。`path` 可以是任意平台的路径字符串（游标里存的原样）。
+pub fn logical_file_name(path: &str) -> &str {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    match name.strip_suffix(COMPRESSED_SUFFIX) {
+        Some(plain) if plain.ends_with(PLAIN_SUFFIX) => plain,
+        _ => name,
+    }
+}
+
+/// 同一逻辑名的两种形态同时存在时（压缩或解压的瞬间）只留普通形态：
+/// 它是 Codex 正在写的那份，内容不少于压缩那份。保持原有顺序。
+pub fn dedupe_siblings(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let plain: HashSet<PathBuf> = paths
+        .iter()
+        .filter(|path| !is_compressed(path))
+        .cloned()
+        .collect();
+    paths
+        .into_iter()
+        .filter(|path| !is_compressed(path) || !plain.contains(&logical_path(path)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +154,48 @@ mod tests {
         assert!(!is_rollout_file(Path::new("/x/rollout-a.zst")));
         assert!(!is_rollout_file(Path::new("/x/notes.txt")));
         assert!(!is_compressed(Path::new("/x/rollout-a.zst")));
+    }
+
+    #[test]
+    fn logical_and_sibling_paths() {
+        let plain = PathBuf::from("/x/rollout-a.jsonl");
+        let zst = PathBuf::from("/x/rollout-a.jsonl.zst");
+        assert_eq!(logical_path(&zst), plain);
+        assert_eq!(logical_path(&plain), plain);
+        assert_eq!(sibling(&plain), Some(zst.clone()));
+        assert_eq!(sibling(&zst), Some(plain));
+        assert_eq!(sibling(Path::new("/x/a.txt")), None);
+    }
+
+    #[test]
+    fn logical_file_name_handles_both_separators() {
+        assert_eq!(
+            logical_file_name("/a/b/rollout-x.jsonl.zst"),
+            "rollout-x.jsonl"
+        );
+        assert_eq!(
+            logical_file_name("C:\\a\\rollout-x.jsonl"),
+            "rollout-x.jsonl"
+        );
+        assert_eq!(logical_file_name("rollout-x.zst"), "rollout-x.zst");
+    }
+
+    #[test]
+    fn dedupe_keeps_plain_and_order() {
+        let paths = vec![
+            PathBuf::from("/x/b.jsonl.zst"),
+            PathBuf::from("/x/a.jsonl.zst"),
+            PathBuf::from("/x/a.jsonl"),
+            PathBuf::from("/y/a.jsonl.zst"),
+        ];
+        assert_eq!(
+            dedupe_siblings(paths),
+            vec![
+                PathBuf::from("/x/b.jsonl.zst"),
+                PathBuf::from("/x/a.jsonl"),
+                PathBuf::from("/y/a.jsonl.zst"),
+            ]
+        );
     }
 
     #[test]
