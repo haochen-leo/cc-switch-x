@@ -2099,7 +2099,7 @@ async fn restore_proxy_state_on_startup(state: &store::AppState) {
     for app_type in apps_to_restore {
         match state
             .proxy_service
-            .set_takeover_for_app(app_type, true)
+            .restore_takeover_on_startup(app_type)
             .await
         {
             Ok(()) => {
@@ -2107,14 +2107,6 @@ async fn restore_proxy_state_on_startup(state: &store::AppState) {
             }
             Err(e) => {
                 log::error!("✗ 恢复 {app_type} 的代理接管状态失败: {e}");
-                // 失败时清除该应用的状态，避免下次启动再次尝试
-                if let Err(clear_err) = state
-                    .proxy_service
-                    .set_takeover_for_app(app_type, false)
-                    .await
-                {
-                    log::error!("清除 {app_type} 代理状态失败: {clear_err}");
-                }
             }
         }
     }

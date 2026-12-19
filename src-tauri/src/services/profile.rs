@@ -332,6 +332,10 @@ impl ProfileService {
         profile_id: &str,
         scope: ProfileScope,
     ) -> Result<(Vec<String>, bool), AppError> {
+        // 项目切换会先释放接管，必须在自动保存旧项目之前拒绝。
+        for app in scope.apps() {
+            crate::services::codex_aggregation::require_aggregation_off(&state.db, app)?;
+        }
         let mut warnings = Vec::new();
 
         // 自动保存旧项目当前状态（仅当前分组），失败不阻塞切换

@@ -329,6 +329,8 @@ function App() {
   const { data: piCurrentState } = usePiCurrentState(activeApp === "pi");
   const providers = useMemo(() => data?.providers ?? {}, [data]);
   const currentProviderId = data?.currentProviderId ?? "";
+  const codexAggregationSelected =
+    proxyAppId === "codex" && currentProviderId === CODEX_AGGREGATE_PROVIDER_ID;
   const isOpenClawView =
     activeApp === "openclaw" &&
     (currentView === "providers" ||
@@ -464,6 +466,9 @@ function App() {
 
   useTauriEvent("universal-provider-synced", async () => {
     await queryClient.invalidateQueries({ queryKey: ["providers"] });
+    await queryClient.invalidateQueries({
+      queryKey: ["codexAggregationStatus"],
+    });
     try {
       await providersApi.updateTrayMenu();
     } catch (error) {
@@ -494,6 +499,15 @@ function App() {
     await queryClient.invalidateQueries({
       queryKey: ["providers", "claude-desktop"],
     });
+  });
+
+  useTauriEvent<string>("codex-aggregation-refresh-failed", (error) => {
+    toast.warning(
+      t("proxy.codexAggregation.sourceRefreshFailed", {
+        defaultValue: "供应商已保存，聚合目录未更新",
+      }),
+      { description: error, duration: 8000 },
+    );
   });
 
   useTauriEvent<SyncStatusUpdatedPayload | null | undefined>(
@@ -1450,15 +1464,19 @@ function App() {
                     <ClaudeDesktopRouteToggle />
                   ) : proxyAppId ? (
                     <>
-                      {proxyAppId === "codex" && <CodexAggregationToggle />}
-                      {settingsData?.enableLocalProxy &&
-                        !(
-                          proxyAppId === "codex" &&
-                          currentProviderId === CODEX_AGGREGATE_PROVIDER_ID
-                        ) && <ProxyToggle activeApp={proxyAppId} />}
-                      {settingsData?.enableFailoverToggle && (
-                        <FailoverToggle activeApp={proxyAppId} />
+                      {proxyAppId === "codex" && (
+                        <CodexAggregationToggle
+                          selected={codexAggregationSelected}
+                        />
                       )}
+                      {settingsData?.enableLocalProxy &&
+                        !codexAggregationSelected && (
+                          <ProxyToggle activeApp={proxyAppId} />
+                        )}
+                      {settingsData?.enableFailoverToggle &&
+                        !codexAggregationSelected && (
+                          <FailoverToggle activeApp={proxyAppId} />
+                        )}
                     </>
                   ) : null}
                 </div>

@@ -35,20 +35,28 @@ export function FailoverToggle({ className, activeApp }: FailoverToggleProps) {
 
   const appLabel = getAppLabel(activeApp);
 
-  const tooltipText = !takeoverEnabled
-    ? t("failover.tooltip.takeoverRequired", {
-        app: appLabel,
-        defaultValue: `请先接管 ${appLabel}，再启用故障转移`,
-      })
-    : isEnabled
-      ? t("failover.tooltip.enabled", {
-          app: appLabel,
-          defaultValue: `${appLabel} 故障转移已启用\n按队列优先级（P1→P2→...）选择供应商`,
+  // 全局停止会保留故障转移开关，Codex 进入聚合前需能直接关掉它。
+  const canDisable = activeApp === "codex" && isEnabled;
+  const tooltipText =
+    !takeoverEnabled && canDisable
+      ? t("failover.tooltip.disableSaved", {
+          defaultValue:
+            "接管已停止。关闭保留的故障转移开关后，即可使用多模型聚合。",
         })
-      : t("failover.tooltip.disabled", {
-          app: appLabel,
-          defaultValue: `启用 ${appLabel} 故障转移\n将立即切换到队列 P1，并在失败时自动切换到下一个`,
-        });
+      : !takeoverEnabled
+        ? t("failover.tooltip.takeoverRequired", {
+            app: appLabel,
+            defaultValue: `请先接管 ${appLabel}，再启用故障转移`,
+          })
+        : isEnabled
+          ? t("failover.tooltip.enabled", {
+              app: appLabel,
+              defaultValue: `${appLabel} 故障转移已启用\n按队列优先级（P1→P2→...）选择供应商`,
+            })
+          : t("failover.tooltip.disabled", {
+              app: appLabel,
+              defaultValue: `启用 ${appLabel} 故障转移\n将立即切换到队列 P1，并在失败时自动切换到下一个`,
+            });
 
   return (
     <div
@@ -73,7 +81,9 @@ export function FailoverToggle({ className, activeApp }: FailoverToggleProps) {
       <Switch
         checked={isEnabled}
         onCheckedChange={handleToggle}
-        disabled={setEnabled.isPending || isLoading || !takeoverEnabled}
+        disabled={
+          setEnabled.isPending || isLoading || (!takeoverEnabled && !canDisable)
+        }
       />
     </div>
   );

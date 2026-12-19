@@ -39,10 +39,12 @@ import type {
 export const CODEX_AGGREGATE_PROVIDER_ID = "codex-multi-provider";
 
 interface CodexAggregationToggleProps {
+  selected?: boolean;
   className?: string;
 }
 
 export function CodexAggregationToggle({
+  selected = false,
   className,
 }: CodexAggregationToggleProps) {
   const { t } = useTranslation();
@@ -58,6 +60,7 @@ export function CodexAggregationToggle({
       queryClient.invalidateQueries({ queryKey: ["providers", "codex"] }),
       queryClient.invalidateQueries({ queryKey: ["proxyStatus"] }),
       queryClient.invalidateQueries({ queryKey: ["proxyTakeoverStatus"] }),
+      queryClient.invalidateQueries({ queryKey: ["appProxyConfig", "codex"] }),
     ]);
   };
   const mutation = useMutation({
@@ -192,10 +195,15 @@ export function CodexAggregationToggle({
         defaultValue:
           "Codex Multi Provider 已启用：{{providerCount}} 个供应商，{{modelCount}} 个模型",
       })
-    : t("proxy.codexAggregation.tooltipInactive", {
-        defaultValue:
-          "开启后把 OpenAI Official 与第三方 Codex 模型汇集到同一个下拉列表",
-      });
+    : selected
+      ? t("proxy.codexAggregation.tooltipRestore", {
+          defaultValue:
+            "当前仍选中聚合卡，但接管未运行。关闭多模型可恢复原供应商。",
+        })
+      : t("proxy.codexAggregation.tooltipInactive", {
+          defaultValue:
+            "开启后把 OpenAI Official 与第三方 Codex 模型汇集到同一个下拉列表",
+        });
   const updateSource = (providerId: string, checked: boolean) => {
     const selected = new Set(selectedProviderIds);
     if (checked) {
@@ -242,7 +250,8 @@ export function CodexAggregationToggle({
           })}
         </span>
         <Switch
-          checked={enabled}
+          // 旧版本可能已停止接管但仍选中聚合卡，允许直接退出并恢复原供应商。
+          checked={enabled || selected}
           onCheckedChange={(checked) => mutation.mutate(checked)}
           disabled={busy}
           aria-label={t("proxy.codexAggregation.switchAria", {

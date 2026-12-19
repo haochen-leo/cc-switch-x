@@ -2868,6 +2868,7 @@
     "tooltip": {
       "enabled": "{{app}} 故障转移已启用\n按队列优先级（P1→P2→...）选择供应商",
       "disabled": "启用 {{app}} 故障转移\n将立即切换到队列 P1，并在失败时自动切换到下一个",
+      "disableSaved": "接管已停止。关闭保留的故障转移开关后，即可使用多模型聚合。",
       "takeoverRequired": "请先接管 {{app}}，再启用故障转移"
     }
   },
@@ -2970,6 +2971,8 @@
     },
     "switchFailed": "切换失败: {{error}}",
     "codexAggregation": {
+      "tooltipRestore": "当前仍选中聚合卡，但接管未运行。关闭多模型可恢复原供应商。",
+      "sourceRefreshFailed": "供应商已保存，聚合目录未更新",
       "enabledToast": "已聚合 {{providerCount}} 个供应商、{{modelCount}} 个模型；完全退出并重启 Codex 后可在下拉列表选择。",
       "disabledToast": "已关闭 Codex 多模型聚合，并恢复开启前的供应商。",
       "toggleFailed": "Codex 多模型聚合失败：{{error}}",

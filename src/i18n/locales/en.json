@@ -2868,6 +2868,7 @@
     "tooltip": {
       "enabled": "{{app}} failover enabled\nRequests follow queue priority (P1→P2→...)",
       "disabled": "Enable {{app}} failover\nSwitches to queue P1 immediately, then falls back on failures",
+      "disableSaved": "Takeover has stopped. Turn off saved failover to use multi-model aggregation.",
       "takeoverRequired": "Take over {{app}} first, then enable failover"
     }
   },
@@ -2970,6 +2971,8 @@
     },
     "switchFailed": "Switch failed: {{error}}",
     "codexAggregation": {
+      "tooltipRestore": "The aggregate provider is still selected while takeover is off. Turn off aggregation to restore your previous provider.",
+      "sourceRefreshFailed": "Provider saved. The aggregate catalog could not be updated.",
       "enabledToast": "Aggregated {{providerCount}} providers and {{modelCount}} models. Fully quit and restart Codex to select them from the dropdown.",
       "disabledToast": "Codex multi-model aggregation is off and the previous provider has been restored.",
       "toggleFailed": "Codex multi-model aggregation failed: {{error}}",

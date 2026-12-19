@@ -5663,17 +5663,7 @@ impl ProviderService {
             return;
         }
 
-        match tauri::async_runtime::block_on(
-            state.proxy_service.refresh_codex_aggregation_if_enabled(),
-        ) {
-            Ok(Some(status)) => log::info!(
-                "Codex 源供应商变化后已刷新聚合目录：{} 个供应商，{} 个模型",
-                status.source_provider_count,
-                status.model_count
-            ),
-            Ok(None) => {}
-            Err(error) => log::error!("Codex 源供应商已更新，但自动刷新聚合目录失败: {error}"),
-        }
+        tauri::async_runtime::block_on(state.proxy_service.refresh_codex_after_source_save());
     }
 
     /// Check whether a provider exists in live config, tolerating parse errors
@@ -5978,7 +5968,7 @@ impl ProviderService {
 
         let is_managed_codex_add = matches!(app_type, AppType::Codex)
             && Self::managed_codex_oauth_account_id(&provider).is_some();
-        let _managed_codex_add_guard = if is_managed_codex_add {
+        let managed_codex_add_guard = if is_managed_codex_add {
             Some(futures::executor::block_on(
                 state.proxy_service.lock_switch_for_app(app_type.as_str()),
             ))
@@ -6074,6 +6064,7 @@ impl ProviderService {
             write_live_with_common_config_for_state(state, &app_type, &provider)?;
         }
 
+        drop(managed_codex_add_guard);
         Self::refresh_codex_aggregation_after_source_change(state, &app_type, &provider.id);
         Ok(true)
     }
@@ -6312,6 +6303,8 @@ impl ProviderService {
             // DB current/live inconsistent with the subsequent save.
             if !is_current {
                 state.db.save_provider(app_type.as_str(), &provider)?;
+                drop(codex_update_switch_guard);
+                Self::refresh_codex_aggregation_after_source_change(state, &app_type, &provider.id);
                 return Ok(true);
             }
 
@@ -6536,6 +6529,9 @@ impl ProviderService {
             return Ok(());
         }
 
+        let _codex_guard = (app_type == AppType::Codex).then(|| {
+            futures::executor::block_on(state.proxy_service.lock_switch_for_app(app_type.as_str()))
+        });
         // For other apps: Check both local settings and database
         let local_current = crate::settings::get_current_provider(&app_type);
         let db_current = state.db.get_current_provider(app_type.as_str())?;
@@ -6546,8 +6542,19 @@ impl ProviderService {
             ));
         }
 
+        if app_type == AppType::Codex
+            && [local_current.as_deref(), db_current.as_deref()].contains(&Some(
+                crate::services::codex_aggregation::CODEX_AGGREGATE_PROVIDER_ID,
+            ))
+        {
+            tauri::async_runtime::block_on(
+                state
+                    .proxy_service
+                    .refresh_codex_aggregation_locked(Some(id)),
+            )
+            .map_err(AppError::Message)?;
+        }
         state.db.delete_provider(app_type.as_str(), id)?;
-        Self::refresh_codex_aggregation_after_source_change(state, &app_type, id);
         Ok(())
     }
 
@@ -6667,6 +6674,8 @@ impl ProviderService {
         } else {
             None
         };
+
+        crate::services::codex_aggregation::require_aggregation_off(&state.db, &app_type)?;
 
         // Backup or live placeholders mean the live file is owned by proxy
         // takeover, even if the proxy server is temporarily stopped or is in the
@@ -8616,7 +8625,10 @@ impl ProviderService {
         // 获取统一供应商（用于删除生成的子供应商）
         let provider = state.db.get_universal_provider(id)?;
 
-        // 删除统一供应商
+        // 先核对聚合来源，避免删除子卡失败时统一供应商已被移除。
+        if provider.as_ref().is_some_and(|p| p.apps.codex) {
+            Self::delete(state, AppType::Codex, &format!("universal-codex-{id}"))?;
+        }
         state.db.delete_universal_provider(id)?;
 
         // 删除生成的子供应商
@@ -8624,10 +8636,6 @@ impl ProviderService {
             if p.apps.claude {
                 let claude_id = format!("universal-claude-{id}");
                 let _ = state.db.delete_provider("claude", &claude_id);
-            }
-            if p.apps.codex {
-                let codex_id = format!("universal-codex-{id}");
-                let _ = state.db.delete_provider("codex", &codex_id);
             }
             if p.apps.gemini {
                 let gemini_id = format!("universal-gemini-{id}");
@@ -8644,6 +8652,13 @@ impl ProviderService {
             .db
             .get_universal_provider(id)?
             .ok_or_else(|| AppError::Message(format!("统一供应商 {id} 不存在")))?;
+
+        if !provider.apps.codex {
+            let codex_id = format!("universal-codex-{id}");
+            if state.db.get_provider_by_id(&codex_id, "codex")?.is_some() {
+                Self::delete(state, AppType::Codex, &codex_id)?;
+            }
+        }
 
         // Keep DB and live projections in sync independently per application:
         // one broken config file must not prevent the other two apps from being
@@ -8694,9 +8709,11 @@ impl ProviderService {
                 &codex_provider.id,
                 &mut live_failures,
             );
-        } else {
-            let codex_id = format!("universal-codex-{id}");
-            let _ = state.db.delete_provider("codex", &codex_id);
+            Self::refresh_codex_aggregation_after_source_change(
+                state,
+                &AppType::Codex,
+                &codex_provider.id,
+            );
         }
 
         // 同步到 Gemini

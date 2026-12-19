@@ -162,12 +162,14 @@ export function ProviderList({
   const addToQueue = useAddToFailoverQueue();
   const removeFromQueue = useRemoveFromFailoverQueue();
 
-  const isFailoverModeActive =
-    supportsFailover &&
-    isProxyTakeover === true &&
-    isAutoFailoverEnabled === true;
   const isCodexAggregationActive =
     appId === "codex" && currentProviderId === CODEX_AGGREGATE_PROVIDER_ID;
+
+  const isFailoverModeActive =
+    supportsFailover &&
+    !isCodexAggregationActive &&
+    isProxyTakeover === true &&
+    isAutoFailoverEnabled === true;
 
   const isOpenCode = appId === "opencode";
   const { data: currentOmoId } = useCurrentOmoProviderId(isOpenCode);

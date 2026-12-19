@@ -1169,6 +1169,30 @@ impl ProxyService {
         let app_type_str = app.as_str();
         let _guard = self.switch_locks.lock_for_app(app_type_str).await;
 
+        if !enabled {
+            crate::services::codex_aggregation::require_aggregation_off(&self.db, &app)
+                .map_err(|error| error.to_string())?;
+        }
+        self.set_takeover_for_app_inner(app, enabled).await
+    }
+
+    /// 启动恢复失败时沿用原来的回滚逻辑。它和用户主动停用接管不同，
+    /// 必须能在聚合卡仍选中时清理未成功启动的接管。
+    pub(crate) async fn restore_takeover_on_startup(&self, app_type: &str) -> Result<(), String> {
+        let app = AppType::from_str(app_type).map_err(|e| e.to_string())?;
+        let _guard = self.switch_locks.lock_for_app(app.as_str()).await;
+        if let Err(error) = self.set_takeover_for_app_inner(app.clone(), true).await {
+            if let Err(clear_error) = self.set_takeover_for_app_inner(app, false).await {
+                log::error!("清除 {app_type} 代理状态失败: {clear_error}");
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    // 调用方持有应用切换锁。聚合开启和退出需在同一把锁内完成接管和切换。
+    async fn set_takeover_for_app_inner(&self, app: AppType, enabled: bool) -> Result<(), String> {
+        let app_type_str = app.as_str();
         if enabled {
             // 1) 代理服务未运行则自动启动
             if !self.is_running().await {
@@ -1822,13 +1846,20 @@ impl ProxyService {
     ///
     /// 会清除 settings 表中的代理状态，下次启动不会自动恢复。
     pub async fn stop_with_restore(&self) -> Result<(), String> {
+        let _guard = self
+            .switch_locks
+            .lock_for_app(AppType::Codex.as_str())
+            .await;
+        crate::services::codex_aggregation::require_aggregation_off(&self.db, &AppType::Codex)
+            .map_err(|error| error.to_string())?;
         // 1. 停止代理服务器（即使未运行也继续执行恢复逻辑）
         if let Err(e) = self.stop().await {
             log::warn!("停止代理服务器失败（将继续恢复 Live 配置）: {e}");
         }
 
         // 2. 恢复原始 Live 配置
-        self.restore_live_configs().await?;
+        self.restore_live_configs_with_lock(Some(AppType::Codex))
+            .await?;
 
         // 3. 清除 proxy_config 表中的接管状态（兼容旧版）
         self.db
@@ -2329,6 +2360,11 @@ impl ProxyService {
 
     /// 恢复原始 Live 配置
     async fn restore_live_configs(&self) -> Result<(), String> {
+        self.restore_live_configs_with_lock(None).await
+    }
+
+    // 手动全局停止已持有 Codex 切换锁，不能在恢复它的 Live 时再次加锁。
+    async fn restore_live_configs_with_lock(&self, locked: Option<AppType>) -> Result<(), String> {
         let mut errors = Vec::new();
 
         for app_type in [
@@ -2337,10 +2373,14 @@ impl ProxyService {
             AppType::Gemini,
             AppType::GrokBuild,
         ] {
-            if let Err(e) = self
-                .restore_live_config_for_app_with_fallback(&app_type)
-                .await
-            {
+            let result = if locked.as_ref() == Some(&app_type) {
+                self.restore_live_config_for_app_with_fallback_inner(&app_type)
+                    .await
+            } else {
+                self.restore_live_config_for_app_with_fallback(&app_type)
+                    .await
+            };
+            if let Err(e) = result {
                 errors.push(e);
             }
         }
@@ -3113,6 +3153,10 @@ impl ProxyService {
         provider_id: &str,
     ) -> Result<HotSwitchOutcome, String> {
         let _guard = self.switch_locks.lock_for_app(app_type).await;
+        if app_type == AppType::Codex.as_str() {
+            crate::services::codex_aggregation::require_aggregation_off(&self.db, &AppType::Codex)
+                .map_err(|error| error.to_string())?;
+        }
         self.hot_switch_provider_inner(app_type, provider_id).await
     }
 
@@ -3671,29 +3715,68 @@ impl ProxyService {
     pub async fn refresh_codex_aggregation_if_enabled(
         &self,
     ) -> Result<Option<crate::services::codex_aggregation::CodexAggregationStatus>, String> {
+        let _guard = self
+            .switch_locks
+            .lock_for_app(AppType::Codex.as_str())
+            .await;
+        self.refresh_codex_aggregation_locked(None).await
+    }
+
+    pub(crate) async fn refresh_codex_after_source_save(&self) {
+        match self.refresh_codex_aggregation_if_enabled().await {
+            Ok(Some(status)) => log::info!(
+                "Codex 已刷新聚合目录：{} 个供应商，{} 个模型",
+                status.source_provider_count,
+                status.model_count
+            ),
+            Ok(None) => {}
+            Err(error) => {
+                log::error!("Codex 源供应商已更新，但自动刷新聚合目录失败: {error}");
+                if let Some(handle) = self.app_handle.read().await.as_ref() {
+                    let _ = handle.emit("codex-aggregation-refresh-failed", error);
+                }
+            }
+        }
+    }
+
+    /// 调用方持有 Codex 切换锁。删除来源前先按剩余卡片构建，失败时保留原来源及目录。
+    pub(crate) async fn refresh_codex_aggregation_locked(
+        &self,
+        deleting: Option<&str>,
+    ) -> Result<Option<crate::services::codex_aggregation::CodexAggregationStatus>, String> {
         use crate::services::codex_aggregation::{
-            build_codex_aggregate_provider, record_models_cache_hash, CodexAggregationStatus,
+            build_codex_aggregate_excluding, record_models_cache_hash, CodexAggregationStatus,
             CODEX_AGGREGATE_PROVIDER_ID,
         };
 
-        if !self.get_codex_aggregation_status().await?.enabled {
+        let status = self.get_codex_aggregation_status().await?;
+        if !status.enabled
+            || deleting.is_some_and(|id| {
+                !status
+                    .selected_provider_ids
+                    .iter()
+                    .any(|selected| selected == id)
+            })
+        {
             return Ok(None);
         }
 
-        let app_type = AppType::Codex;
-        let app_type_str = app_type.as_str();
-        let build = build_codex_aggregate_provider(self.db.as_ref()).await?;
+        let app_type_str = AppType::Codex.as_str();
+        let build = build_codex_aggregate_excluding(&self.db, deleting).await?;
         let previous_provider = self
             .db
             .get_provider_by_id(CODEX_AGGREGATE_PROVIDER_ID, app_type_str)
             .map_err(|error| format!("读取原 Codex 聚合供应商失败: {error}"))?;
 
+        if let Some(previous) = &previous_provider {
+            crate::services::codex_aggregation::remember_route_models(&self.db, previous)?;
+        }
         self.db
             .save_provider(app_type_str, &build.provider)
             .map_err(|error| format!("保存 Codex 聚合供应商失败: {error}"))?;
 
         if let Err(error) = self
-            .hot_switch_provider(app_type_str, CODEX_AGGREGATE_PROVIDER_ID)
+            .hot_switch_provider_inner(app_type_str, CODEX_AGGREGATE_PROVIDER_ID)
             .await
         {
             if let Some(previous_provider) = previous_provider {
@@ -3740,6 +3823,10 @@ impl ProxyService {
             CODEX_AGGREGATE_SOURCE_PROVIDERS_SETTING,
         };
 
+        let _guard = self
+            .switch_locks
+            .lock_for_app(AppType::Codex.as_str())
+            .await;
         let selected =
             normalize_codex_aggregation_source_ids(self.db.as_ref(), &source_provider_ids)?;
         let serialized =
@@ -3755,7 +3842,7 @@ impl ProxyService {
             .map_err(|error| format!("保存 Codex 聚合来源设置失败: {error}"))?;
 
         if was_enabled {
-            match self.refresh_codex_aggregation_if_enabled().await {
+            match self.refresh_codex_aggregation_locked(None).await {
                 Ok(Some(status)) => return Ok(status),
                 Ok(None) => {}
                 Err(error) => {
@@ -3785,6 +3872,10 @@ impl ProxyService {
             CODEX_AGGREGATE_MODEL_EXCLUDES_SETTING,
         };
 
+        let _guard = self
+            .switch_locks
+            .lock_for_app(AppType::Codex.as_str())
+            .await;
         let provider_id = provider_id.trim();
         let sources = codex_aggregation_source_providers(self.db.as_ref())?;
         if !sources
@@ -3803,7 +3894,7 @@ impl ProxyService {
         save_codex_aggregation_model_excludes(self.db.as_ref(), provider_id, &excluded_models)?;
 
         if was_enabled {
-            match self.refresh_codex_aggregation_if_enabled().await {
+            match self.refresh_codex_aggregation_locked(None).await {
                 Ok(Some(status)) => return Ok(status),
                 Ok(None) => {}
                 Err(error) => {
@@ -3836,16 +3927,36 @@ impl ProxyService {
             CODEX_AGGREGATE_PROVIDER_ID,
         };
 
+        let _guard = self
+            .switch_locks
+            .lock_for_app(AppType::Codex.as_str())
+            .await;
         let app_type = AppType::Codex;
         let app_type_str = app_type.as_str();
         let current_provider = crate::settings::get_effective_current_provider(&self.db, &app_type)
             .map_err(|error| format!("读取 Codex 当前供应商失败: {error}"))?;
-        let takeover_enabled = self
+        let config = self
             .db
             .get_proxy_config_for_app(app_type_str)
             .await
-            .map_err(|error| format!("读取 Codex 接管状态失败: {error}"))?
-            .enabled;
+            .map_err(|error| format!("读取 Codex 接管状态失败: {error}"))?;
+        let takeover_enabled = config.enabled;
+        if enabled && config.auto_failover_enabled {
+            return Err("请先关闭 Codex 自动故障转移，再开启多模型聚合".into());
+        }
+        if enabled
+            && takeover_enabled
+            && current_provider.as_deref() == Some(CODEX_AGGREGATE_PROVIDER_ID)
+        {
+            return self.get_codex_aggregation_status().await;
+        }
+        if let Some(previous) = self
+            .db
+            .get_provider_by_id(CODEX_AGGREGATE_PROVIDER_ID, app_type_str)
+            .map_err(|e| e.to_string())?
+        {
+            crate::services::codex_aggregation::remember_route_models(&self.db, &previous)?;
+        }
 
         if enabled {
             // 开启前尝试刷新官方目录；失败时继续读取本地缓存，由构建过程校验。
@@ -3892,7 +4003,7 @@ impl ProxyService {
 
             let started_takeover = !takeover_enabled;
             if started_takeover {
-                if let Err(error) = self.set_takeover_for_app(app_type_str, true).await {
+                if let Err(error) = self.set_takeover_for_app_inner(AppType::Codex, true).await {
                     let _ = self
                         .db
                         .delete_provider(app_type_str, CODEX_AGGREGATE_PROVIDER_ID);
@@ -3901,11 +4012,11 @@ impl ProxyService {
             }
 
             if let Err(error) = self
-                .hot_switch_provider(app_type_str, CODEX_AGGREGATE_PROVIDER_ID)
+                .hot_switch_provider_inner(app_type_str, CODEX_AGGREGATE_PROVIDER_ID)
                 .await
             {
                 if started_takeover {
-                    let _ = self.set_takeover_for_app(app_type_str, false).await;
+                    let _ = self.set_takeover_for_app_inner(AppType::Codex, false).await;
                 }
                 let _ = self
                     .db
@@ -3959,7 +4070,7 @@ impl ProxyService {
 
         if current_provider.as_deref() == Some(CODEX_AGGREGATE_PROVIDER_ID) {
             if takeover_enabled {
-                self.hot_switch_provider(app_type_str, &previous_provider)
+                self.hot_switch_provider_inner(app_type_str, &previous_provider)
                     .await
                     .map_err(|error| format!("恢复 Codex 供应商失败: {error}"))?;
             } else {
@@ -3994,7 +4105,8 @@ impl ProxyService {
                 !crate::proxy::providers::is_codex_official_provider(&provider)
             });
         if takeover_enabled && !previous_takeover && !previous_requires_proxy {
-            self.set_takeover_for_app(app_type_str, false).await?;
+            self.set_takeover_for_app_inner(AppType::Codex, false)
+                .await?;
         }
         self.db
             .delete_provider(app_type_str, CODEX_AGGREGATE_PROVIDER_ID)

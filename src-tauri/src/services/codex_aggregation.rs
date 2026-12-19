@@ -158,6 +158,22 @@ pub struct CodexAggregationBuild {
     pub official_catalog_hash: Option<String>,
 }
 
+/// 手动切换、停用接管和故障转移都不能绕过聚合的退出流程。
+pub(crate) fn require_aggregation_off(
+    db: &Database,
+    app: &AppType,
+) -> Result<(), crate::error::AppError> {
+    if *app == AppType::Codex
+        && crate::settings::get_effective_current_provider(db, app)?.as_deref()
+            == Some(CODEX_AGGREGATE_PROVIDER_ID)
+    {
+        return Err(crate::error::AppError::Message(
+            "请先关闭 Codex 多模型聚合，再执行此操作".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn read_configured_source_provider_ids(db: &Database) -> Result<Option<HashSet<String>>, String> {
     let Some(raw) = db
         .get_setting(CODEX_AGGREGATE_SOURCE_PROVIDERS_SETTING)
@@ -174,7 +190,7 @@ fn read_configured_source_provider_ids(db: &Database) -> Result<Option<HashSet<S
         .filter(|provider_id| !provider_id.is_empty())
         .collect::<HashSet<_>>();
 
-    Ok((!ids.is_empty()).then_some(ids))
+    Ok(Some(ids))
 }
 
 fn real_codex_source_providers(providers: impl IntoIterator<Item = Provider>) -> Vec<Provider> {
@@ -192,18 +208,10 @@ fn resolve_selected_provider_ids(
         .iter()
         .map(|provider| provider.id.clone())
         .collect::<HashSet<_>>();
-    let selected = configured
-        .map(|ids| {
-            ids.intersection(&all_provider_ids)
-                .cloned()
-                .collect::<HashSet<_>>()
-        })
-        .unwrap_or_else(|| all_provider_ids.clone());
-
-    if selected.is_empty() {
-        all_provider_ids
-    } else {
-        selected
+    // 只有从未设置或显式全选（空字符串）才允许自动纳入新供应商。
+    match configured {
+        Some(ids) => ids.intersection(&all_provider_ids).cloned().collect(),
+        None => all_provider_ids,
     }
 }
 
@@ -726,10 +734,21 @@ pub async fn codex_aggregation_source_models(
 pub async fn build_codex_aggregate_provider(
     db: &Database,
 ) -> Result<CodexAggregationBuild, String> {
+    build_codex_aggregate_excluding(db, None).await
+}
+
+pub(crate) async fn build_codex_aggregate_excluding(
+    db: &Database,
+    excluded_id: Option<&str>,
+) -> Result<CodexAggregationBuild, String> {
     let providers = db
         .get_all_providers(AppType::Codex.as_str())
         .map_err(|error| format!("读取 Codex 供应商失败: {error}"))?;
-    let source_providers = real_codex_source_providers(providers.into_values());
+    let source_providers = real_codex_source_providers(
+        providers
+            .into_values()
+            .filter(|provider| Some(provider.id.as_str()) != excluded_id),
+    );
     let official = source_providers
         .iter()
         .find(|provider| provider.id == CODEX_OFFICIAL_PROVIDER_ID)
@@ -738,6 +757,9 @@ pub async fn build_codex_aggregate_provider(
     let configured = read_configured_source_provider_ids(db)?;
     let selected_provider_ids =
         resolve_selected_provider_ids(&source_providers, configured.as_ref());
+    if selected_provider_ids.is_empty() {
+        return Err("Codex 多模型至少需要一个来源，请先改选供应商或关闭聚合".into());
+    }
     let source_provider_statuses =
         source_provider_statuses(&source_providers, &selected_provider_ids);
     let selected_provider_ids_in_order = source_provider_statuses
@@ -758,7 +780,6 @@ pub async fn build_codex_aggregate_provider(
 
     let mut merged_models = Vec::new();
     let mut routes = Map::new();
-    let mut seen_catalog_models = HashSet::new();
     let mut source_provider_ids = HashSet::new();
     let mut warnings = Vec::new();
     let mut official_catalog_hash = None;
@@ -787,7 +808,7 @@ pub async fn build_codex_aggregate_provider(
                     {
                         official_tool_modes.insert(model.clone(), tool_mode.to_string());
                     }
-                    if seen_catalog_models.insert(catalog_model.clone()) {
+                    if !routes.contains_key(&catalog_model) {
                         routes.insert(catalog_model, aggregate_route(&official.id, model.as_str()));
                         merged_models.push(entry);
                         source_provider_ids.insert(CODEX_OFFICIAL_PROVIDER_ID.to_string());
@@ -836,7 +857,14 @@ pub async fn build_codex_aggregate_provider(
             inherit_official_tool_mode(&mut entry, &model, &official_tool_modes);
             let (catalog_model, entry) =
                 namespace_catalog_entry(&loaded_provider.provider, &model, entry);
-            if !seen_catalog_models.insert(catalog_model.clone()) {
+            if let Some(existing) = routes.get(&catalog_model) {
+                if existing.get("providerId").and_then(Value::as_str)
+                    != Some(loaded_provider.provider.id.as_str())
+                {
+                    return Err(format!(
+                        "Codex 聚合模型标识 {catalog_model} 对应多个供应商，请修改供应商名称后重试"
+                    ));
+                }
                 continue;
             }
             routes.insert(
@@ -1322,36 +1350,62 @@ fn model_entry_is_explicitly_unavailable(entry: &Value) -> bool {
             })
 }
 
-/// 聚合路由表 "slug → 上游模型" 映射（键统一小写）。
-///
-/// 供会话日志解析回填模型使用：路由表键的顺序随版本变化
-///（`provider/model` 与 `model/provider` 并存），调用方需双向查找。
-pub fn aggregate_route_model_map(db: &Database) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let Ok(providers) = db.get_all_providers(AppType::Codex.as_str()) else {
-        return map;
+const ROUTE_HISTORY_SETTING: &str = "codex_aggregate_route_history";
+
+fn append_route_models(map: &mut HashMap<String, String>, provider: &Provider) {
+    let Some(routes) = provider
+        .settings_config
+        .get("codexAggregateRoutes")
+        .and_then(Value::as_object)
+    else {
+        return;
     };
-    for provider in providers.into_values() {
-        if !provider.is_codex_aggregate() {
+    for (slug, route) in routes {
+        // 官方模型没有供应商后缀，不需要额外保存。
+        if !slug.contains('/') {
             continue;
         }
-        let Some(routes) = provider
-            .settings_config
-            .get("codexAggregateRoutes")
-            .and_then(Value::as_object)
-        else {
-            continue;
-        };
-        for (slug, route) in routes {
-            if let Some(model) = route
-                .get("model")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|model| !model.is_empty())
-            {
-                map.insert(slug.to_ascii_lowercase(), model.to_string());
-            }
+        if let Some(model) = route
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            map.insert(slug.to_ascii_lowercase(), model.to_owned());
         }
+    }
+}
+
+fn route_history(db: &Database) -> Result<HashMap<String, String>, String> {
+    db.get_setting(ROUTE_HISTORY_SETTING)
+        .map_err(|e| e.to_string())?
+        .map(|raw| {
+            serde_json::from_str(&raw).map_err(|e| format!("读取 Codex 历史模型别名失败: {e}"))
+        })
+        .unwrap_or_else(|| Ok(HashMap::new()))
+}
+
+/// 替换或移除旧目录前只保留别名和模型，不复制供应商配置及凭据。
+pub(crate) fn remember_route_models(db: &Database, provider: &Provider) -> Result<(), String> {
+    let mut history = route_history(db)?;
+    append_route_models(&mut history, provider);
+    db.set_setting(
+        ROUTE_HISTORY_SETTING,
+        &serde_json::to_string(&history).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("保存 Codex 历史模型别名失败: {e}"))
+}
+
+/// 用量回填优先使用当前目录，已下架的模型再查历史发布记录。
+pub fn aggregate_route_model_map(db: &Database) -> HashMap<String, String> {
+    let mut map = route_history(db).unwrap_or_else(|error| {
+        log::warn!("{error}");
+        HashMap::new()
+    });
+    if let Ok(Some(provider)) =
+        db.get_provider_by_id(CODEX_AGGREGATE_PROVIDER_ID, AppType::Codex.as_str())
+    {
+        append_route_models(&mut map, &provider);
     }
     map
 }
@@ -1389,6 +1443,362 @@ pub fn aggregate_provider_stats(provider: &Provider) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn source_card(id: &str, name: &str, model: &str) -> Provider {
+        Provider::with_id(
+            id.into(),
+            name.into(),
+            json!({
+                "auth": {"OPENAI_API_KEY":"test-key"},
+                "config": "",
+                "modelCatalog":{"models":[{"model":model}]}
+            }),
+            None,
+        )
+    }
+
+    fn aggregation_state(selected: &str) -> crate::AppState {
+        let db = std::sync::Arc::new(Database::memory().unwrap());
+        db.init_default_official_providers().unwrap();
+        for (id, name, model) in [
+            ("first", "Relay", "kimi-k3"),
+            ("second", "Other", "qwen3.8-max"),
+        ] {
+            db.save_provider("codex", &source_card(id, name, model))
+                .unwrap();
+        }
+        db.set_setting(CODEX_AGGREGATE_SOURCE_PROVIDERS_SETTING, selected)
+            .unwrap();
+        crate::AppState::new(db)
+    }
+
+    fn activate_aggregation(state: &crate::AppState) {
+        let db = &state.db;
+        db.set_current_provider("codex", "second").unwrap();
+        crate::settings::set_current_provider(&AppType::Codex, Some("second")).unwrap();
+        tauri::async_runtime::block_on(async {
+            let mut config = db.get_proxy_config_for_app("codex").await.unwrap();
+            config.enabled = true;
+            db.update_proxy_config_for_app(config).await.unwrap();
+            let previous = db.get_provider_by_id("second", "codex").unwrap().unwrap();
+            state
+                .proxy_service
+                .update_live_backup_from_provider("codex", &previous)
+                .await
+                .unwrap();
+            assert!(
+                state
+                    .proxy_service
+                    .set_codex_aggregation(true)
+                    .await
+                    .unwrap()
+                    .enabled
+            );
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn deleting_an_inactive_selection_never_opts_in_other_sources() {
+        let _home = crate::test_support::TestHome::new();
+        let state = aggregation_state(r#"["first"]"#);
+        crate::ProviderService::delete(&state, AppType::Codex, "first").unwrap();
+        for setting in [r#"["first"]"#, "[]", ""] {
+            state
+                .db
+                .set_setting(CODEX_AGGREGATE_SOURCE_PROVIDERS_SETTING, setting)
+                .unwrap();
+            let sources = codex_aggregation_source_providers(&state.db).unwrap();
+            assert!(!sources.is_empty());
+            assert!(sources.iter().all(|p| p.selected == setting.is_empty()));
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn deleting_the_last_or_only_usable_source_keeps_the_published_route() {
+        let _home = crate::test_support::TestHome::new();
+        let state = aggregation_state(r#"["first"]"#);
+        activate_aggregation(&state);
+        let db = &state.db;
+        for selection in [r#"["first"]"#, r#"["first","codex-official"]"#] {
+            db.set_setting(CODEX_AGGREGATE_SOURCE_PROVIDERS_SETTING, selection)
+                .unwrap();
+            let error =
+                crate::ProviderService::delete(&state, AppType::Codex, "first").unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(if selection.contains("official") {
+                        "官方源为空"
+                    } else {
+                        "至少需要一个来源"
+                    }),
+                "{error}"
+            );
+            assert!(db.get_provider_by_id("first", "codex").unwrap().is_some());
+            let agg = db
+                .get_provider_by_id(CODEX_AGGREGATE_PROVIDER_ID, "codex")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                agg.settings_config["codexAggregateRoutes"]["kimi-k3/Relay"]["providerId"],
+                "first"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn source_removal_republishes_remaining_routes_and_retains_usage_aliases_on_exit() {
+        let _home = crate::test_support::TestHome::new();
+        let state = aggregation_state(r#"["first","second"]"#);
+        activate_aggregation(&state);
+        let db = &state.db;
+        crate::ProviderService::delete(&state, AppType::Codex, "first").unwrap();
+        assert!(db.get_provider_by_id("first", "codex").unwrap().is_none());
+        let agg = db
+            .get_provider_by_id(CODEX_AGGREGATE_PROVIDER_ID, "codex")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            agg.settings_config["codexAggregateRoutes"],
+            json!({"qwen3.8-max/Other":{"providerId":"second","model":"qwen3.8-max"}})
+        );
+        assert_eq!(aggregate_route_model_map(db)["kimi-k3/relay"], "kimi-k3");
+        let status =
+            tauri::async_runtime::block_on(state.proxy_service.set_codex_aggregation(false))
+                .unwrap();
+        assert!(!status.enabled);
+        assert_eq!(
+            db.get_current_provider("codex").unwrap().as_deref(),
+            Some("second")
+        );
+        assert!(db
+            .get_provider_by_id(CODEX_AGGREGATE_PROVIDER_ID, "codex")
+            .unwrap()
+            .is_none());
+        let aliases = aggregate_route_model_map(db);
+        assert_eq!(aliases["kimi-k3/relay"], "kimi-k3");
+        assert_eq!(aliases["qwen3.8-max/other"], "qwen3.8-max");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn aggregation_blocks_manual_stop_and_switch_until_normal_exit() {
+        let _home = crate::test_support::TestHome::new();
+        let state = aggregation_state(r#"["first"]"#);
+        activate_aggregation(&state);
+        let proxy = &state.proxy_service;
+        assert!(crate::ProviderService::switch(&state, AppType::Codex, "second").is_err());
+        use crate::services::profile::{ProfileScope, ProfileService};
+        let profile = ProfileService::create(&state, "codex-test", ProfileScope::Codex).unwrap();
+        assert!(
+            ProfileService::apply(&state, &profile.id, ProfileScope::Codex)
+                .unwrap_err()
+                .to_string()
+                .contains("关闭 Codex 多模型聚合")
+        );
+        let agg = state
+            .db
+            .get_provider_by_id(CODEX_AGGREGATE_PROVIDER_ID, "codex")
+            .unwrap()
+            .unwrap();
+        assert!(!crate::proxy::provider_router::provider_supports_failover(
+            "codex", &agg
+        ));
+        tauri::async_runtime::block_on(async {
+            assert!(proxy.set_takeover_for_app("codex", false).await.is_err());
+            assert!(proxy.stop_with_restore().await.is_err());
+            assert!(proxy.switch_proxy_target("codex", "second").await.is_err());
+            assert!(proxy.get_codex_aggregation_status().await.unwrap().enabled);
+            assert!(state.db.get_live_backup("codex").await.unwrap().is_some());
+            assert_eq!(
+                crate::settings::get_current_provider(&AppType::Codex).as_deref(),
+                Some(CODEX_AGGREGATE_PROVIDER_ID)
+            );
+            assert!(!proxy.set_codex_aggregation(false).await.unwrap().enabled);
+            proxy.set_takeover_for_app("codex", false).await.unwrap();
+            assert!(
+                !state
+                    .db
+                    .get_proxy_config_for_app("codex")
+                    .await
+                    .unwrap()
+                    .enabled
+            );
+            assert!(state.db.get_live_backup("codex").await.unwrap().is_none());
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn failover_blocks_aggregation_and_conflicting_routes_never_replace_the_catalog() {
+        let _home = crate::test_support::TestHome::new();
+        let state = aggregation_state(r#"["first","second"]"#);
+        let db = &state.db;
+        db.set_proxy_flags_sync("codex", true, true).unwrap();
+        assert!(
+            tauri::async_runtime::block_on(state.proxy_service.set_codex_aggregation(true))
+                .unwrap_err()
+                .contains("故障转移")
+        );
+        db.set_proxy_flags_sync("codex", true, false).unwrap();
+        activate_aggregation(&state);
+        let original = db
+            .get_provider_by_id(CODEX_AGGREGATE_PROVIDER_ID, "codex")
+            .unwrap()
+            .unwrap();
+        for (a, b) in [(1, 2), (2, 1)] {
+            for (id, sort) in [("first", a), ("second", b)] {
+                let mut card = source_card(id, "Relay", "kimi-k3");
+                card.sort_index = Some(sort);
+                db.save_provider("codex", &card).unwrap();
+            }
+            let err = tauri::async_runtime::block_on(
+                state.proxy_service.refresh_codex_aggregation_if_enabled(),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("kimi-k3/Relay") && err.contains("修改供应商名称"),
+                "{err}"
+            );
+            assert_eq!(
+                db.get_provider_by_id(CODEX_AGGREGATE_PROVIDER_ID, "codex")
+                    .unwrap()
+                    .unwrap()
+                    .settings_config,
+                original.settings_config
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn universal_delete_and_disable_preserve_the_last_codex_source() {
+        let _home = crate::test_support::TestHome::new();
+        let state = aggregation_state(r#"["universal-codex-shared"]"#);
+        let mut parent = crate::provider::UniversalProvider::new(
+            "shared".into(),
+            "Shared".into(),
+            "custom".into(),
+            "https://relay.example".into(),
+            "test-key".into(),
+        );
+        parent.apps.codex = true;
+        state.db.save_universal_provider(&parent).unwrap();
+        let child = source_card("universal-codex-shared", "Shared", "kimi-k3");
+        state.db.save_provider("codex", &child).unwrap();
+        activate_aggregation(&state);
+        assert!(crate::ProviderService::delete_universal(&state, "shared")
+            .unwrap_err()
+            .to_string()
+            .contains("至少需要一个来源"));
+        assert!(state.db.get_universal_provider("shared").unwrap().is_some());
+        parent.apps.codex = false;
+        state.db.save_universal_provider(&parent).unwrap();
+        assert!(
+            crate::ProviderService::sync_universal_to_apps(&state, "shared")
+                .unwrap_err()
+                .to_string()
+                .contains("至少需要一个来源")
+        );
+        assert!(state
+            .db
+            .get_provider_by_id(&child.id, "codex")
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn exit_preserves_aggregation_and_old_stopped_state_can_still_restore() {
+        let _home = crate::test_support::TestHome::new();
+        let state = aggregation_state(r#"["first"]"#);
+        activate_aggregation(&state);
+        let proxy = &state.proxy_service;
+        tauri::async_runtime::block_on(async {
+            proxy.stop_with_restore_keep_state().await.unwrap();
+            assert!(proxy.get_codex_aggregation_status().await.unwrap().enabled);
+            // 旧版本停止代理后仍可能选中聚合卡。
+            state
+                .db
+                .set_proxy_flags_sync("codex", false, false)
+                .unwrap();
+            assert!(!proxy.set_codex_aggregation(false).await.unwrap().enabled);
+            assert_eq!(
+                crate::settings::get_current_provider(&AppType::Codex).as_deref(),
+                Some("second")
+            );
+            assert_eq!(
+                state.db.get_current_provider("codex").unwrap().as_deref(),
+                Some("second")
+            );
+            assert!(state
+                .db
+                .get_provider_by_id(CODEX_AGGREGATE_PROVIDER_ID, "codex")
+                .unwrap()
+                .is_none());
+            proxy.stop_with_restore().await.unwrap();
+        });
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn aggregation_restores_live_after_restart_and_manual_stops_leave_it_running() {
+        let _home = crate::test_support::TestHome::new();
+        let state = aggregation_state(r#"["first"]"#);
+        let db = &state.db;
+        let mut config = db.get_proxy_config().await.unwrap();
+        config.listen_port = 0;
+        db.update_proxy_config(config).await.unwrap();
+        crate::codex_config::write_codex_live_atomic(&json!({}), Some("model = \"gpt-5.4\"\n"))
+            .unwrap();
+        db.set_current_provider("codex", CODEX_OFFICIAL_PROVIDER_ID)
+            .unwrap();
+        crate::settings::set_current_provider(&AppType::Codex, Some(CODEX_OFFICIAL_PROVIDER_ID))
+            .unwrap();
+        let proxy = &state.proxy_service;
+        assert!(proxy.set_codex_aggregation(true).await.unwrap().enabled);
+        let live =
+            || std::fs::read_to_string(crate::codex_config::get_codex_config_path()).unwrap();
+        let aggregate_live = live();
+        assert!(proxy.detect_takeover_in_live_config_for_app(&AppType::Codex));
+        assert!(proxy.stop_with_restore().await.is_err());
+        assert!(proxy.set_takeover_for_app("codex", false).await.is_err());
+        assert!(proxy.is_running().await);
+        assert_eq!(live(), aggregate_live);
+        proxy.stop_with_restore_keep_state().await.unwrap();
+        assert!(!proxy.is_running().await);
+
+        let restarted = crate::ProxyService::new(db.clone());
+        restarted
+            .restore_takeover_on_startup("codex")
+            .await
+            .unwrap();
+        assert!(restarted.is_running().await);
+        assert!(restarted.detect_takeover_in_live_config_for_app(&AppType::Codex));
+        let router = crate::proxy::ProviderRouter::new(db.clone());
+        let (routes, applied) = router
+            .select_providers_for_request("codex", &json!({"model":"kimi-k3/Relay"}))
+            .await
+            .unwrap();
+        assert!(applied);
+        assert_eq!(routes[0].id, "first");
+        assert!(
+            !restarted
+                .set_codex_aggregation(false)
+                .await
+                .unwrap()
+                .enabled
+        );
+        assert!(!restarted.is_running().await);
+        assert!(!restarted.detect_takeover_in_live_config_for_app(&AppType::Codex));
+        assert_eq!(
+            db.get_current_provider("codex").unwrap().as_deref(),
+            Some(CODEX_OFFICIAL_PROVIDER_ID)
+        );
+    }
 
     struct CatalogTestHome {
         _dir: tempfile::TempDir,

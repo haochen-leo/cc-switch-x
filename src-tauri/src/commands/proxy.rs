@@ -66,6 +66,10 @@ pub async fn set_proxy_takeover_for_app(
     app_type: String,
     enabled: bool,
 ) -> Result<(), String> {
+    state
+        .proxy_service
+        .set_takeover_for_app(&app_type, enabled)
+        .await?;
     // Codex 第三方供应商关闭接管 = 直连降级模式：catalog 保底铺平工具，
     // 但 tool_search 延迟发现和 namespace 命名空间工具会不可用。按项目
     // "降级但可用 → 警告放行"的惯例（同 proxy-official-warning），不硬拦，
@@ -89,10 +93,7 @@ pub async fn set_proxy_takeover_for_app(
             }
         }
     }
-    state
-        .proxy_service
-        .set_takeover_for_app(&app_type, enabled)
-        .await
+    Ok(())
 }
 
 /// 获取 Codex 官方 + 第三方模型聚合状态。
@@ -106,10 +107,13 @@ pub async fn get_codex_aggregation_status(
 /// 开启/关闭 Codex 官方 + 第三方模型聚合入口。
 #[tauri::command]
 pub async fn set_codex_aggregation(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     enabled: bool,
 ) -> Result<crate::services::codex_aggregation::CodexAggregationStatus, String> {
-    state.proxy_service.set_codex_aggregation(enabled).await
+    let status = state.proxy_service.set_codex_aggregation(enabled).await?;
+    crate::tray::refresh_tray_menu(&app);
+    Ok(status)
 }
 
 /// 设置 Codex 多模型聚合使用的来源供应商。
@@ -239,13 +243,20 @@ pub async fn update_proxy_config_for_app(
 ) -> Result<(), String> {
     let db = &state.db;
     let app_type = config.app_type.clone();
-    require_proxy_app(&app_type)?;
+    let app = require_proxy_app(&app_type)?;
+    // 超时设置页也会回写接管与故障转移字段，不能让旧表单绕开聚合约束。
+    let guard = state.proxy_service.lock_switch_for_app(app.as_str()).await;
+    if !config.enabled || config.auto_failover_enabled {
+        crate::services::codex_aggregation::require_aggregation_off(db, &app)
+            .map_err(|error| error.to_string())?;
+    }
     let circuit_config = CircuitBreakerConfig::from(&config);
 
     db.update_proxy_config_for_app(config)
         .await
         .map_err(|e| e.to_string())?;
 
+    drop(guard);
     state
         .proxy_service
         .update_circuit_breaker_config_for_app(&app_type, circuit_config)

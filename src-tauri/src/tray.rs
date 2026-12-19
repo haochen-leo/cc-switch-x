@@ -558,6 +558,7 @@ pub fn handle_provider_tray_event(app: &tauri::AppHandle, event_id: &str) -> boo
 /// 处理 Auto 点击：启用 proxy 和 auto_failover
 fn handle_auto_click(app: &tauri::AppHandle, app_type: &AppType) -> Result<(), AppError> {
     if let Some(app_state) = app.try_state::<AppState>() {
+        crate::services::codex_aggregation::require_aggregation_off(&app_state.db, app_type)?;
         let app_type_str = app_type.as_str();
 
         // 强一致语义：Auto 模式开启后立即切到队列 P1（P1→P2→...）
@@ -642,20 +643,23 @@ fn handle_auto_click(app: &tauri::AppHandle, app_type: &AppType) -> Result<(), A
             return Err(AppError::Message(format!("执行接管失败: {e}")));
         }
 
-        // 3) 设置 auto_failover_enabled = true
-        app_state
-            .db
-            .set_proxy_flags_sync(app_type_str, true, true)?;
-
-        // 3.1) 立即切到队列 P1（热切换：不写 Live，仅更新 DB/settings/备份）
+        // 接管期间可能有聚合切换，持锁重查后再切到队首并保存开关。
+        let guard = futures::executor::block_on(proxy_service.lock_switch_for_app(app_type_str));
+        crate::services::codex_aggregation::require_aggregation_off(&app_state.db, app_type)?;
         if let Err(e) = futures::executor::block_on(
-            proxy_service.switch_proxy_target(app_type_str, &p1_provider_id),
+            proxy_service.hot_switch_provider_inner(app_type_str, &p1_provider_id),
         ) {
             log::error!("[Tray] Auto 模式切换到队列 P1 失败: {e}");
             return Err(AppError::Message(format!(
                 "Auto 模式切换到队列 P1 失败: {e}"
             )));
         }
+
+        // 切换成功后设置 auto_failover_enabled = true
+        app_state
+            .db
+            .set_proxy_flags_sync(app_type_str, true, true)?;
+        drop(guard);
 
         // 4) 更新托盘菜单
         if let Ok(new_menu) = create_tray_menu(app, app_state.inner()) {
@@ -689,6 +693,7 @@ fn handle_provider_click(
     provider_id: &str,
 ) -> Result<(), AppError> {
     if let Some(app_state) = app.try_state::<AppState>() {
+        crate::services::codex_aggregation::require_aggregation_off(&app_state.db, app_type)?;
         let app_type_str = app_type.as_str();
 
         // 获取当前 proxy 状态，保持 enabled 不变，只关闭 auto_failover
@@ -817,6 +822,8 @@ pub fn create_tray_menu(
 
             let mut submenu_builder = SubmenuBuilder::with_id(app, &submenu_id, &submenu_label);
 
+            let aggregation_selected = section.app_type == AppType::Codex
+                && current_id == crate::services::codex_aggregation::CODEX_AGGREGATE_PROVIDER_ID;
             for (id, provider) in sort_providers(&providers) {
                 let is_current = current_id == *id;
                 let is_official_blocked = is_app_taken_over
@@ -834,7 +841,7 @@ pub fn create_tray_menu(
                     app,
                     format!("{}{}", section.prefix, id),
                     &label,
-                    !is_official_blocked, // disabled when blocked
+                    !is_official_blocked && !aggregation_selected && !provider.is_codex_aggregate(),
                     is_current,
                     None::<&str>,
                 )

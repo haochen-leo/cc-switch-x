@@ -27,7 +27,7 @@ fn require_failover_provider(
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("供应商不存在: {provider_id}"))?;
     if !crate::proxy::provider_router::provider_supports_failover(app_type, &provider) {
-        return Err("Codex Official 账号卡不支持自动故障转移".to_string());
+        return Err("Codex Official 账号卡和聚合卡不支持自动故障转移".to_string());
     }
     Ok(provider)
 }
@@ -175,6 +175,16 @@ pub async fn set_auto_failover_enabled(
         "[Failover] Setting auto_failover_enabled: app_type='{app_type}', enabled={enabled}"
     );
 
+    // 持锁直到开关落库，避免切到队首后、保存开关前被聚合接管。
+    let guard = state.proxy_service.lock_switch_for_app(&app_type).await;
+    if enabled && app_type == crate::AppType::Codex.as_str() {
+        crate::services::codex_aggregation::require_aggregation_off(
+            &state.db,
+            &crate::AppType::Codex,
+        )
+        .map_err(|error| error.to_string())?;
+    }
+
     // 读取当前配置
     let mut config = state
         .db
@@ -258,7 +268,7 @@ pub async fn set_auto_failover_enabled(
     if enabled {
         if let Err(e) = state
             .proxy_service
-            .switch_proxy_target(&app_type, &p1_provider_id)
+            .hot_switch_provider_inner(&app_type, &p1_provider_id)
             .await
         {
             if let Some(provider_id) = auto_added_provider_id {
@@ -278,6 +288,7 @@ pub async fn set_auto_failover_enabled(
         .await
         .map_err(|e| e.to_string())?;
 
+    drop(guard);
     if enabled {
         // 发射 provider-switched 事件（让前端刷新当前供应商）
         let event_data = serde_json::json!({
