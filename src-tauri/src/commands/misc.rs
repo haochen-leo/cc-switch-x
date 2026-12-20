@@ -3233,11 +3233,10 @@ pub(crate) fn run_background_command_with_timeout(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
+    // Windows 超时由 taskkill /T 清理子树，只有 Unix 需要在启动前隔离进程组。
+    #[cfg(target_os = "windows")]
+    command.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(not(target_os = "windows"))]
     isolate_child_process_group(&mut command);
     let child = command.spawn().map_err(|error| error.to_string())?;
     wait_child_output(child, CommandDeadline::from_timeout(Some(timeout)))
