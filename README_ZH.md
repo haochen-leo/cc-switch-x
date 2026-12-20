@@ -9,7 +9,7 @@
 [![Built with Tauri](https://img.shields.io/badge/built%20with-Tauri%202-orange.svg)](https://tauri.app/)
 [![Downloads](https://img.shields.io/github/downloads/haochen-leo/cc-switch-x/total)](https://github.com/haochen-leo/cc-switch-x/releases)
 
-中文 · [English](README_EN.md) · [日本語](README_JA.md) · [Deutsch](README_DE.md)
+[English](README.md) · 简体中文 · [日本語](README_JA.md) · [Deutsch](README_DE.md)
 
 **[下载 Beta](https://github.com/haochen-leo/cc-switch-x/releases) · [安装与更新](#安装与更新) · [快速开始](#快速开始) · [本版说明](docs/release-notes/v0.1.0-beta.14-zh.md) · [用户手册](docs/user-manual/zh/README.md)**
 
