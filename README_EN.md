@@ -2,90 +2,89 @@
 
 # CC Switch X
 
-> Unofficial fork of [CC Switch](https://github.com/farion1231/cc-switch), based on upstream `43e1d99084ed9b2f5dc252fd35c5adaf29d6876e` (CC Switch 3.20.4). CC Switch X uses an isolated `~/.cc-switch-x` database and does not share the official runtime database.
-
-See the [CC Switch X fork and maintenance policy](docs/cc-switch-x-maintenance.md)
-for database compatibility, future schema upgrades, and the Git workflow.
-
-### Multi-provider routing and compatibility for Claude and Codex, built on CC Switch
+**Pick models from one menu in Codex and route Claude Code requests by model role.**
 
 [![Version](https://img.shields.io/github/v/release/haochen-leo/cc-switch-x?include_prereleases&color=blue&label=version)](https://github.com/haochen-leo/cc-switch-x/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](https://github.com/haochen-leo/cc-switch-x/releases)
 [![Built with Tauri](https://img.shields.io/badge/built%20with-Tauri%202-orange.svg)](https://tauri.app/)
-[![Downloads](https://img.shields.io/github/downloads/haochen-leo/cc-switch-x/total)](https://github.com/haochen-leo/cc-switch-x/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/haochen-leo/cc-switch-x/total)](https://github.com/haochen-leo/cc-switch-x/releases)
 
-### Upstream project: **[CC Switch](https://github.com/farion1231/cc-switch)**
+[中文](README.md) · English · [日本語](README_JA.md) · [Deutsch](README_DE.md)
 
-[中文](README.md) | English | [日本語](README_JA.md) | [Deutsch](README_DE.md) | [Changelog](CHANGELOG.md)
+**[Download Beta](https://github.com/haochen-leo/cc-switch-x/releases) · [Installation](#installation) · [Quick start](#quick-start) · [Release notes](docs/release-notes/v0.1.0-beta.14-en.md) · [User manual](docs/user-manual/en/README.md)**
 
 </div>
 
-## Why CC Switch X?
+CC Switch X is an independent, unofficial fork of [CC Switch](https://github.com/farion1231/cc-switch) 3.20.4. It builds on provider management, tray switching, MCP, prompts, and Skills with additional routing and protocol support.
 
-CC Switch X is a focused fork for users who need Claude and Codex to work reliably across multiple official and third-party model providers. It keeps the desktop management foundation of [CC Switch](https://github.com/farion1231/cc-switch), while concentrating X development on provider aggregation, protocol compatibility, routing, and resilience.
-
-- **Claude multi-provider, per model role** — Map display names and upstream models for each Claude role (Sonnet / Opus / Fable / Haiku), and route different roles to different providers — for example Opus from one endpoint, background Haiku from a cheaper one.
-- **Codex multi-provider aggregation** — Official and third-party Codex providers are aggregated into a single entry, so models from every source appear side by side in the same Codex model dropdown and switch seamlessly with the official ones.
-- **Deep Responses API adaptation** — Codex speaks the Responses API, whose semantics (reasoning items, tool-call replay, session state, caching behavior) are under-documented and still shifting, while most endpoints that advertise "OpenAI-compatible" behavior silently diverge from it. Making arbitrary upstreams behave correctly under Codex is where most of CC Switch X's adaptation work lives.
-- **Robustness under pressure** — Automatic retry with backoff on 429 / rate-limit responses, circuit breaker, and a priority failover queue keep long sessions alive when a provider degrades.
+- **Codex model picker** — Combine official and third-party providers in one list and hide individual models. The local proxy routes requests to the provider behind each model.
+- **Claude Code routing** — Keep Opus and Sonnet on your primary provider and send background Haiku requests elsewhere. Set the display name and the requested model separately for each role.
+- **Protocol support and recovery** — The local proxy handles tool calls and streaming across Responses, Chat Completions, and Anthropic Messages. Configure backoff for HTTP 429, circuit breakers, and priority-based failover.
+- **Sessions and usage** — Read compressed Codex sessions, check your Google quota in Antigravity, and track CLI and desktop usage. Steps inherited by an Antigravity fork count only once.
 
 ## Screenshots
 
-|                  Claude per-role model mapping & routing                  |                 Codex model source aggregation                 |
-| :-----------------------------------------------------------------------: | :------------------------------------------------------------: |
-| ![Claude per-role model mapping](assets/screenshots/claude-models-en.png) | ![Codex model sources](assets/screenshots/codex-models-en.png) |
+Screenshots from beta.5. The current version hides automatic failover while Multi-model is active.
 
-|                                     Codex model picker (desktop app)                                     |
-| :------------------------------------------------------------------------------------------------------: |
-| ![Codex model picker with official and third-party models](assets/screenshots/codex-model-picker-en.png) |
+| Assign Claude Code roles | Select Codex model sources |
+| :---: | :---: |
+| ![Assign Claude Code roles](assets/screenshots/claude-models-en.png) | ![Select Codex model sources](assets/screenshots/codex-models-en.png) |
 
-## Built on CC Switch
+**Official and third-party models in the Codex desktop app**
 
-[Full Changelog](CHANGELOG.md) | [Release Notes](docs/release-notes/v0.1.0-beta.14-en.md)
+![Official and third-party models in the Codex desktop app](assets/screenshots/codex-model-picker-en.png)
 
-CC Switch X retains the upstream project's broad desktop-management capabilities: provider and configuration management for nine AI tools, MCP / Prompts / Skills, tray switching, usage tracking, sessions, cloud sync, import/export, backups, and cross-platform support. See the [upstream project](https://github.com/farion1231/cc-switch) for the general feature set and the [user manual](docs/user-manual/en/README.md) for usage details.
+## Installation
+
+Open [GitHub Releases](https://github.com/haochen-leo/cc-switch-x/releases), select the newest `v0.1.0-beta.N` release, and expand **Assets**. The `updater` entry contains only the in-app update manifest.
+
+| Platform | Choose a package |
+| --- | --- |
+| macOS 12+ | Use `macOS.dmg` or `macOS.zip` on both Intel and Apple silicon. |
+| Windows 10+ | Use `Windows.msi` for x64 or `Windows-arm64.msi` for ARM64. For a portable install, choose the matching `Portable.zip`. |
+| Linux | Choose `x86_64` or `arm64`, then `.deb` for Debian / Ubuntu, `.rpm` for Fedora / openSUSE, or `.AppImage`. |
+
+Quit the app and back up `~/.cc-switch-x` before upgrading. From beta.10 onward, check for updates in **Settings → About**. Download updates manually for beta.9 and earlier or for Windows portable builds.
+
+Verify downloads against the release’s `SHA256SUMS.txt`. macOS builds use ad-hoc signing without Apple notarization. Windows installers are unsigned. Your system may show a warning on first launch.
+
+## Quick start
+
+Select an app in the toolbar. Use **+** to add a provider or import an existing configuration.
+
+- **Codex** — Open the settings beside **Multi-model** and select your sources. Turn off automatic failover, then enable **Multi-model**. X starts local routing for Codex automatically. Quit and reopen Codex to see the combined model list. Turn off Multi-model before switching to an individual provider, disabling routing, or enabling failover.
+- **Claude Code** — Edit a provider and fill in **Model Mapping**. To route roles separately, enable **Model Routing Provider** and local routing for Claude Code. Unassigned roles follow the active provider.
+- **Antigravity** — Use your Google sign-in or configure a third-party gateway. Quit and reopen Antigravity after switching. Checking Google quota requires the `agy` CLI and a signed-in account.
+
+> **Migrating from CC Switch** — On first launch, X can import selected settings from a compatible upstream database in read-only mode. X stores its data in `~/.cc-switch-x` and defaults to port `15722`. Both apps can write to the same client configuration, so let only one manage a given client at a time. [Import scope and isolation](docs/cc-switch-x-maintenance.md)
 
 ## FAQ
 
 <details>
-<summary><strong>Which AI tools does CC Switch support?</strong></summary>
+<summary><strong>Which apps are supported?</strong></summary>
 
-CC Switch supports nine tools: **Claude Code**, **Claude Desktop**, **Codex**, **Gemini CLI**, **Grok Build**, **OpenCode**, **OpenClaw**, **Hermes**, and **Pi**. Each tool has dedicated provider presets and configuration management.
-
-</details>
-
-<details>
-<summary><strong>Do I need to restart the terminal after switching providers?</strong></summary>
-
-For most tools, yes — restart your terminal or the CLI tool for changes to take effect. The exception is **Claude Code**, which currently supports hot-switching of provider data without a restart.
+Claude Code, Claude Desktop, Codex, Gemini CLI, Grok Build, OpenCode, OpenClaw, Hermes, Pi, MiniMax Code, and Antigravity. Features vary by app. Local proxy takeover is available for Claude Code, Codex, Gemini CLI, and Grok Build. Claude Desktop has separate routing settings.
 
 </details>
 
 <details>
-<summary><strong>My plugin configuration disappeared after switching providers — what happened?</strong></summary>
+<summary><strong>Why is the previous model still active?</strong></summary>
 
-CC Switch provides a "Shared Config Snippet" feature to pass common data (beyond API keys and endpoints) between providers. Go to "Edit Provider" → "Shared Config Panel" → click "Extract from Current Provider" to save all common data. When creating a new provider, check "Write Shared Config" (enabled by default) to include plugin data in the new provider. All your configuration items are preserved in the default provider imported when you first launched the app.
-
-</details>
-
-<details>
-<summary><strong>macOS installation</strong></summary>
-
-CC Switch X beta builds are not signed or notarized with an X-specific Apple certificate yet. Download only from this repository's Releases page, verify the source, and expect a Gatekeeper warning on first launch. We recommend using the `.dmg` installer when it is available.
+Check that the new provider is enabled. Claude Code can switch providers while local routing is active. If the client still uses the configuration it loaded at startup, quit and reopen it. In Codex Multi-model mode, switch models in Codex itself.
 
 </details>
 
 <details>
-<summary><strong>Why can't I delete the currently active provider?</strong></summary>
+<summary><strong>How can I keep plugin settings across providers?</strong></summary>
 
-CC Switch follows a "minimal intrusion" design principle — even if you uninstall the app, your CLI tools will continue to work normally. The system always keeps one active configuration, because deleting all configurations would make the corresponding CLI tool unusable. If you rarely use a specific CLI tool, you can hide it in Settings. To switch back to official login, see the next question.
+Edit the provider, open the common configuration panel, and click **Extract from Editor**. Review the snippet, then select **Apply Common Config** for the other providers. Keep provider-specific keys and endpoints out of the shared snippet.
 
 </details>
 
 <details>
-<summary><strong>How do I switch back to official login?</strong></summary>
+<summary><strong>How do I remove the active provider or return to official sign-in?</strong></summary>
 
-Add an official provider from the preset list. After switching to it, run the Log out / Log in flow, and then you can freely switch between the official provider and third-party providers. Codex supports switching between different official providers, making it easy to switch between multiple Plus or Team accounts.
+For apps that use one active provider, switch to another before removing the original. To return to official sign-in, select the official preset and follow the client’s login prompts. In Codex, turn off Multi-model first.
 
 </details>
 
@@ -94,7 +93,7 @@ Add an official provider from the preset list. After switching to it, run the Lo
 
 - **Database**: `~/.cc-switch-x/cc-switch.db` (SQLite — providers, MCP, prompts, skills)
 - **Local settings**: `~/.cc-switch-x/settings.json` (device-level UI preferences)
-- **Backups**: `~/.cc-switch-x/backups/` (auto-rotated, keeps 10 most recent)
+- **Backups**: `~/.cc-switch-x/backups/` (auto-rotated, keeps the 10 most recent by default)
 - **Skills**: `~/.cc-switch-x/skills/` (symlinked to corresponding apps by default)
 - **Skill Backups**: `~/.cc-switch-x/skill-backups/` (created automatically before uninstall, keeps 20 most recent)
 
@@ -106,74 +105,16 @@ Add an official provider from the preset list. After switching to it, run the Lo
 The AppImage forces `GDK_BACKEND=x11` (XWayland) to avoid a historical native-Wayland crash. On newer Wayland + NVIDIA setups this can leave the web content area unclickable (the title-bar buttons still work) and black-screen on resize. Launch with the opt-in escape hatch to switch back to native Wayland:
 
 ```bash
-CC_SWITCH_GDK_BACKEND=wayland ./CC-Switch-*.AppImage
+CC_SWITCH_GDK_BACKEND=wayland ./CC-Switch-X-*.AppImage
 ```
 
 If you launch from a desktop icon, add it to the `.desktop` `Exec=` line (e.g. `env CC_SWITCH_GDK_BACKEND=wayland /path/to/AppImage`) or set it in your session environment. The variable is generic: on tiling Wayland compositors (sway/Hyprland) where clicks don't register, try `CC_SWITCH_GDK_BACKEND=x11` instead. Leaving it unset keeps the default behavior.
 
 </details>
 
-## Documentation
+## Development and architecture
 
-For detailed guides on every feature, check out the **[User Manual](docs/user-manual/en/README.md)** — covering provider management, MCP/Prompts/Skills, proxy & failover, and more.
-
-## Quick Start
-
-### Basic Usage
-
-1. **Add Provider**: Click "Add Provider" → Choose a preset or create custom configuration
-2. **Switch Provider**:
-   - Main UI: Select provider → Click "Enable"
-   - System Tray: Click provider name directly (instant effect)
-3. **Takes Effect**: Restart your terminal or the corresponding CLI tool to apply changes (Claude Code does not require a restart)
-4. **Back to Official**: Add an "Official Login" preset, restart the CLI tool, then follow its login/OAuth flow
-
-### MCP, Prompts, Skills & Sessions
-
-- **MCP**: Click the "MCP" button → Add servers via templates or custom config → Toggle per-app sync
-- **Prompts**: Click "Prompts" → Create presets with Markdown editor → Activate to sync to live files
-- **Skills**: Click "Skills" → Browse GitHub repos → One-click install to supported apps
-- **Sessions**: Click "Sessions" → Browse, search, and restore conversation history across supported session sources
-
-> **Note**: On first launch, you can manually import existing CLI tool configs as the default provider.
-
-## Download & Installation
-
-### System Requirements
-
-- **Windows**: Windows 10 and above
-- **macOS**: macOS 12 (Monterey) and above
-- **Linux**: Ubuntu 22.04+ / Debian 11+ / Fedora 34+ and other mainstream distributions
-
-### Windows Users
-
-Download the latest `CC-Switch-X-v{version}-Windows.msi` installer or `CC-Switch-X-v{version}-Windows-Portable.zip` portable version from the [Releases](https://github.com/haochen-leo/cc-switch-x/releases) page.
-
-### macOS Users
-
-**Method 1: Homebrew**
-
-CC Switch X does not have a dedicated Homebrew Cask yet. Use the manual download below or build from source.
-
-**Method 2: Manual Download**
-
-Download `CC-Switch-X-v{version}-macOS.dmg` (recommended) or `.zip` from the [Releases](https://github.com/haochen-leo/cc-switch-x/releases) page.
-
-> **Note**: CC Switch X beta builds are not signed or notarized yet. Verify the download source and expect a Gatekeeper warning.
-
-### Arch Linux Users
-
-CC Switch X does not have a dedicated AUR package yet. The upstream `cc-switch-bin` package installs official CC Switch, not CC Switch X.
-
-### Linux Users
-
-Download the latest Linux build from the [Releases](https://github.com/haochen-leo/cc-switch-x/releases) page:
-
-- `CC-Switch-X-v{version}-Linux-x86_64.deb` (Debian/Ubuntu)
-- `CC-Switch-X-v{version}-Linux-x86_64.rpm` (Fedora/RHEL/openSUSE)
-- `CC-Switch-X-v{version}-Linux-x86_64.AppImage` (Universal)
-
-> **Flatpak**: Not included in official releases. You can build it yourself from the `.deb` — see [`flatpak/README.md`](flatpak/README.md) for instructions.
+The [upstream manual](docs/user-manual/en/README.md) covers MCP, prompts, Skills, sessions, and cloud sync. For X packages, paths, and ports, follow this page. [Upstream changelog](CHANGELOG.md)
 
 <details>
 <summary><strong>Architecture Overview</strong></summary>
@@ -200,7 +141,6 @@ Download the latest Linux build from the [Releases](https://github.com/haochen-l
 
 **Core Design Patterns**
 
-- **SSOT** (Single Source of Truth): All data stored in `~/.cc-switch-x/cc-switch.db` (SQLite)
 - **Dual-layer Storage**: SQLite for syncable data, JSON for device-level settings
 - **Dual-way Sync**: Write to live files on switch, backfill from live when editing active provider
 - **Atomic Writes**: Temp file + rename pattern prevents config corruption
@@ -223,16 +163,16 @@ Download the latest Linux build from the [Releases](https://github.com/haochen-l
 
 ### Environment Requirements
 
-- Node.js 18+
-- pnpm 8+
-- Rust 1.85+
-- Tauri CLI 2.8+
+- Node.js 22.12.0 ([`.node-version`](.node-version))
+- pnpm 10.12.3 ([`package.json`](package.json))
+- Rust 1.95 ([`rust-toolchain.toml`](rust-toolchain.toml))
+- Tauri CLI 2 (`pnpm tauri`)
 
 ### Development Commands
 
 ```bash
 # Install dependencies
-pnpm install
+pnpm install --frozen-lockfile
 
 # Dev mode (hot reload)
 pnpm dev
@@ -305,7 +245,7 @@ pnpm test:unit --coverage
 
 **Frontend**: React 18 · TypeScript · Vite · TailwindCSS 3.4 · TanStack Query v5 · react-i18next · react-hook-form · zod · shadcn/ui · @dnd-kit
 
-**Backend**: Tauri 2.8 · Rust · serde · tokio · thiserror · tauri-plugin-updater/process/dialog/store/log
+**Backend**: Tauri 2 · Rust · serde · tokio · thiserror · tauri-plugin-updater/process/dialog/store/log
 
 **Testing**: vitest · MSW · @testing-library/react
 

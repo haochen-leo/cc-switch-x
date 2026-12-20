@@ -2,87 +2,89 @@
 
 # CC Switch X
 
-> [CC Switch](https://github.com/farion1231/cc-switch) を基にした非公式フォークです。実行データは独立した `~/.cc-switch-x` に保存されます。
-
-### CC Switch を基盤に、Claude と Codex のマルチプロバイダルーティングと互換性を強化
+**Codex では複数のプロバイダーのモデルを一つのメニューから選択。Claude Code ではモデルの役割ごとに接続先を指定できます。**
 
 [![Version](https://img.shields.io/github/v/release/haochen-leo/cc-switch-x?include_prereleases&color=blue&label=version)](https://github.com/haochen-leo/cc-switch-x/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](https://github.com/haochen-leo/cc-switch-x/releases)
 [![Built with Tauri](https://img.shields.io/badge/built%20with-Tauri%202-orange.svg)](https://tauri.app/)
-[![Downloads](https://img.shields.io/github/downloads/haochen-leo/cc-switch-x/total)](https://github.com/haochen-leo/cc-switch-x/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/haochen-leo/cc-switch-x/total)](https://github.com/haochen-leo/cc-switch-x/releases)
 
-### 上流プロジェクト：**[CC Switch](https://github.com/farion1231/cc-switch)**
+[中文](README.md) · [English](README_EN.md) · 日本語 · [Deutsch](README_DE.md)
 
-[中文](README.md) | [English](README_EN.md) | 日本語 | [Deutsch](README_DE.md) | [Changelog](CHANGELOG.md)
+**[ベータ版をダウンロード](https://github.com/haochen-leo/cc-switch-x/releases) · [インストール](#インストール) · [クイックスタート](#クイックスタート) · [リリースノート](docs/release-notes/v0.1.0-beta.14-en.md) · [マニュアル](docs/user-manual/ja/README.md)**
 
 </div>
 
-## CC Switch X を選ぶ理由
+CC Switch X は [CC Switch](https://github.com/farion1231/cc-switch) 3.20.4 をベースにした非公式の独立フォークです。プロバイダー管理、トレイからの切り替え、MCP、プロンプト、Skills を引き継ぎ、ルーティングとプロトコル変換を拡張しています。
 
-CC Switch X は、複数の公式・サードパーティモデルプロバイダで Claude と Codex を安定して利用したいユーザー向けのフォークです。[CC Switch](https://github.com/farion1231/cc-switch) のデスクトップ管理基盤を維持しつつ、プロバイダ集約、プロトコル互換性、モデルルーティング、実行時の堅牢性に開発の重点を置いています。
-
-- **Claude マルチプロバイダ（モデルロール単位）** — Sonnet / Opus / Fable / Haiku の各ロールごとに表示名と上流モデルをマッピングし、ロール別に異なるプロバイダへルーティングできます——例：Opus はあるエンドポイントから、バックグラウンドの Haiku は安価な別エンドポイントから。
-- **Codex マルチプロバイダ集約** — 公式・サードパーティの Codex プロバイダを 1 つのエントリに集約し、各ソースのモデルが Codex の同じモデルドロップダウンに並んで表示され、公式モデルとシームレスに切り替えられます。
-- **Responses API への深い適合** — Codex は Responses API で通信しますが、そのセマンティクス（推論アイテム、ツール呼び出しの再生、セッション状態、キャッシュ動作）は文書化が不十分で変化し続け、「OpenAI 互換」を謳うエンドポイントの多くはサイレントに乖離しています。任意の上流を Codex 下で正しく動作させることが、CC Switch X が最も注力した適合領域です。
-- **堅牢性の強化** — 429 / レート制限時の自動リトライとバックオフ、サーキットブレーカー、優先度フェイルオーバーキューにより、プロバイダが不安定なときも長時間セッションを維持します。
+- **Codex のモデル選択** — 公式とサードパーティのモデルを一つのリストにまとめ、不要なモデルを非表示にできます。ローカルプロキシが選択したモデルの提供元へリクエストを転送します。
+- **Claude Code の役割別ルーティング** — 例えば Opus と Sonnet はメインのプロバイダーに、Haiku のバックグラウンド処理は別の接続先に振り分けられます。表示名と実際に使うモデルは個別に設定できます。
+- **プロトコル変換と障害対応** — Responses、Chat Completions、Anthropic Messages のツール呼び出しとストリーミングに対応します。HTTP 429 時の再試行、サーキットブレーカー、優先順位に基づくフェイルオーバーも設定できます。
+- **セッションと使用量** — Codex の圧縮済みセッションを開けます。Antigravity では Google の残り利用枠や CLI・デスクトップ版の使用量を確認でき、分岐元から引き継いだステップは一度だけ集計されます。
 
 ## スクリーンショット
 
-|               Claude ロール別モデルマッピング & ルーティング                |                    Codex モデルソース集約                     |
-| :-------------------------------------------------------------------------: | :-----------------------------------------------------------: |
-| ![Claude ロール別モデルマッピング](assets/screenshots/claude-models-en.png) | ![Codex モデルソース](assets/screenshots/codex-models-en.png) |
+画像は beta.5 のものです。現行版ではマルチモデルを有効にすると自動フェイルオーバーのスイッチが非表示になります。
 
-|                              Codex モデル選択（デスクトップアプリ実機）                              |
-| :--------------------------------------------------------------------------------------------------: |
-| ![公式とサードパーティのモデルが並ぶ Codex モデル選択](assets/screenshots/codex-model-picker-en.png) |
+| Claude Code の役割別設定 | Codex のモデル提供元を選択 |
+| :---: | :---: |
+| ![Claude Code の役割別設定](assets/screenshots/claude-models-en.png) | ![Codex のモデル提供元を選択](assets/screenshots/codex-models-en.png) |
 
-## CC Switch を基盤として
+**Codex デスクトップ版で公式とサードパーティのモデルを一覧表示**
 
-[完全な更新履歴](CHANGELOG.md) | [リリースノート](docs/release-notes/v0.1.0-beta.14-en.md)
+![Codex デスクトップ版で公式とサードパーティのモデルを一覧表示](assets/screenshots/codex-model-picker-en.png)
 
-CC Switch X は、9 種類の AI ツール向けプロバイダ・設定管理、MCP / Prompts / Skills、トレイ切り替え、使用量追跡、セッション管理、クラウド同期、インポート・エクスポート、バックアップ、クロスプラットフォーム対応など、上流の幅広いデスクトップ管理機能を継承しています。一般機能は[上流プロジェクト](https://github.com/farion1231/cc-switch)、利用方法は[ユーザーマニュアル](docs/user-manual/en/README.md)を参照してください。
+## インストール
+
+[GitHub Releases](https://github.com/haochen-leo/cc-switch-x/releases) で最新の `v0.1.0-beta.N` を選び、**Assets** を開いてください。`updater` にはアプリ内更新用のマニフェストのみが含まれます。
+
+| OS | パッケージの選び方 |
+| --- | --- |
+| macOS 12 以降 | Intel と Apple シリコン共通の `macOS.dmg` または `macOS.zip` を使用します。 |
+| Windows 10 以降 | x64 は `Windows.msi`、ARM64 は `Windows-arm64.msi`。ポータブル版は各アーキテクチャの `Portable.zip` を選びます。 |
+| Linux | CPU に合わせて `x86_64` または `arm64` を選択。Debian / Ubuntu は `.deb`、Fedora / openSUSE は `.rpm` を使用します。`.AppImage` も利用できます。 |
+
+更新前にアプリを終了し、`~/.cc-switch-x` をバックアップしてください。beta.10 以降は **設定 → バージョン情報** から更新を確認できます。beta.9 以前と Windows ポータブル版は手動でダウンロードしてください。
+
+同じリリースの `SHA256SUMS.txt` でファイルを検証できます。macOS 版はアドホック署名のみで Apple の公証を受けておらず、Windows 版は未署名です。初回起動時に警告が表示される場合があります。
+
+## クイックスタート
+
+上部のツールバーからアプリを選び、**+** でプロバイダーを追加するか、既存の設定をインポートします。
+
+- **Codex** — マルチモデルの設定メニューで提供元を選び、自動フェイルオーバーをオフにしてからマルチモデルを有効にします。X が自動的にローカルルーティングを開始します。Codex を完全に終了して再起動するとモデル一覧が更新されます。個別のプロバイダーへの切り替え、ルーティングの停止、フェイルオーバーの有効化の前にはマルチモデルをオフにしてください。
+- **Claude Code** — プロバイダーの編集画面でモデルマッピングを設定します。役割ごとに接続先を変えるには「モデルルーティングプロバイダー」と Claude Code のローカルルーティングを有効にします。指定のない役割は現在のプロバイダーを使用します。
+- **Antigravity** — Google ログインまたはサードパーティのゲートウェイを選び、切り替え後に Antigravity を完全に終了して再起動します。Google の利用枠の確認には、ログイン済みの `agy` CLI が必要です。
+
+> **公式版からの移行** — 初回起動時に互換性のある公式版のデータベースを読み取り専用で開き、一部の設定を取り込めます。X の保存先は `~/.cc-switch-x`、既定のポートは `15722` です。両方のアプリが同じクライアント設定を書き換えるため、同一クライアントを同時に管理しないでください。[インポート範囲とデータの分離](docs/cc-switch-x-maintenance.md)
 
 ## よくある質問
 
 <details>
-<summary><strong>CC Switch はどの AI ツールに対応していますか？</strong></summary>
+<summary><strong>どのアプリに対応していますか？</strong></summary>
 
-CC Switch は **Claude Code**、**Claude Desktop**、**Codex**、**Gemini CLI**、**Grok Build**、**OpenCode**、**OpenClaw**、**Hermes**、**Pi** の 9 つのツールに対応しています。各ツールに専用のプロバイダプリセットと設定管理が用意されています。
-
-</details>
-
-<details>
-<summary><strong>プロバイダを切り替えた後、ターミナルの再起動は必要ですか？</strong></summary>
-
-ほとんどのツールでは、はい。変更を反映するにはターミナルまたは CLI ツールを再起動してください。ただし **Claude Code** は例外で、現在プロバイダデータのホットスイッチに対応しており、再起動は不要です。
+Claude Code、Claude Desktop、Codex、Gemini CLI、Grok Build、OpenCode、OpenClaw、Hermes、Pi、MiniMax Code、Antigravity。使える機能はアプリによって異なります。ローカルプロキシによる接続先の切り替えに対応するのは Claude Code、Codex、Gemini CLI、Grok Build です。Claude Desktop には専用のルーティング設定があります。
 
 </details>
 
 <details>
-<summary><strong>プロバイダを切り替えた後、プラグイン設定が消えてしまいました。どうすればよいですか？</strong></summary>
+<summary><strong>切り替え後も以前のモデルが使われるのはなぜですか？</strong></summary>
 
-CC Switch には「共有設定スニペット」機能があり、APIキーやエンドポイント以外の共通データをプロバイダ間で引き継ぐことができます。「プロバイダ編集」→「共有設定パネル」→「現在のプロバイダから抽出」をクリックして、すべての共通データを保存してください。新しいプロバイダを作成する際に「共有設定を適用」にチェック（デフォルトで有効）を入れれば、プラグインなどのデータが新しいプロバイダ設定に含まれます。すべての設定項目は、アプリ初回起動時にインポートされたデフォルトプロバイダに保存されており、失われることはありません。
-
-</details>
-
-<details>
-<summary><strong>macOS のインストールについて</strong></summary>
-
-CC Switch X Beta ビルドは、X 固有の Apple 証明書による署名・公証にまだ対応していません。このリポジトリの Releases からのみダウンロードし、配布元を確認してください。初回起動時に Gatekeeper 警告が表示される場合があります。利用可能な場合は `.dmg` インストーラを推奨します。
+目的のプロバイダーが有効か確認してください。Claude Code はローカルルーティング中に再起動なしで切り替えられます。起動時の設定が残っている場合はクライアントを再起動してください。Codex のマルチモデル利用中は Codex 側のモデル一覧で切り替えます。
 
 </details>
 
 <details>
-<summary><strong>現在アクティブなプロバイダを削除できないのはなぜですか？</strong></summary>
+<summary><strong>プロバイダー間でプラグイン設定を共有するには？</strong></summary>
 
-CC Switch は「最小限の介入」という設計原則に従っています。アプリをアンインストールしても、CLI ツールは正常に動作し続けます。すべての設定を削除すると対応する CLI ツールが使用できなくなるため、システムは常にアクティブな設定を 1 つ保持します。特定の CLI ツールをあまり使用しない場合は、設定で非表示にできます。公式ログインに戻す方法は、次の質問をご覧ください。
+プロバイダー編集画面の共通設定パネルで「編集内容から抽出」を選びます。内容を確認し、ほかのプロバイダーで「共通設定を適用」にチェックを入れます。個別のキーや接続先は共有する設定から外します。
 
 </details>
 
 <details>
-<summary><strong>公式ログインに戻すにはどうすればよいですか？</strong></summary>
+<summary><strong>使用中のプロバイダーを削除したり、公式ログインに戻したりするには？</strong></summary>
 
-プリセットリストから公式プロバイダを追加してください。切り替え後、ログアウト／ログインのフローを実行すれば、以降は公式プロバイダとサードパーティプロバイダを自由に切り替えられます。Codex では異なる公式プロバイダ間の切り替えに対応しており、複数の Plus アカウントや Team アカウントの切り替えに便利です。
+一度に一つだけ使うアプリでは、先に別のプロバイダーに切り替えてから元の設定を削除します。公式ログインに戻す場合は公式プリセットを選び、クライアントの案内に従ってください。Codex では先にマルチモデルをオフにします。
 
 </details>
 
@@ -91,86 +93,28 @@ CC Switch は「最小限の介入」という設計原則に従っています�
 
 - **データベース**: `~/.cc-switch-x/cc-switch.db`（SQLite -- プロバイダ、MCP、Prompts、Skills）
 - **ローカル設定**: `~/.cc-switch-x/settings.json`（デバイスレベルの UI 設定）
-- **バックアップ**: `~/.cc-switch-x/backups/`（自動ローテーション、最新 10 件を保持）
+- **バックアップ**: `~/.cc-switch-x/backups/`（自動ローテーション、既定で最新 10 件を保持）
 - **Skills**: `~/.cc-switch-x/skills/`（デフォルトでシンボリックリンクにより対応アプリに接続）
 - **Skill バックアップ**: `~/.cc-switch-x/skill-backups/`（アンインストール前に自動作成、最新 20 件を保持）
 
 </details>
 
 <details>
-<summary><strong>Linux（Wayland + NVIDIA）：Web コンテンツがクリックできない・リサイズで黒画面になる</strong></summary>
+<summary><strong>Linux（Wayland + NVIDIA）Web コンテンツがクリックできない・リサイズで黒画面になる</strong></summary>
 
 AppImage は過去のネイティブ Wayland クラッシュを避けるため `GDK_BACKEND=x11`（XWayland）を強制します。新しい Wayland + NVIDIA 環境ではこれが原因で Web コンテンツ領域がクリックできなくなり（タイトルバーのボタンは動作します）、リサイズ時に黒画面になることがあります。内蔵のエスケープハッチでネイティブ Wayland に戻せます：
 
 ```bash
-CC_SWITCH_GDK_BACKEND=wayland ./CC-Switch-*.AppImage
+CC_SWITCH_GDK_BACKEND=wayland ./CC-Switch-X-*.AppImage
 ```
 
 デスクトップアイコンから起動する場合は、`.desktop` の `Exec=` 行に追記するか（例：`env CC_SWITCH_GDK_BACKEND=wayland /path/to/AppImage`）、セッション環境で設定してください。この変数は汎用です：タイル型 Wayland コンポジタ（sway/Hyprland）でクリックが効かない場合は、逆に `CC_SWITCH_GDK_BACKEND=x11` を試してください。未設定の場合は既定の動作のままです。
 
 </details>
 
-## ドキュメント
+## 開発とアーキテクチャ
 
-各機能の詳しい使い方については、**[ユーザーマニュアル](docs/user-manual/ja/README.md)** をご覧ください。プロバイダ管理、MCP/Prompts/Skills、プロキシとフェイルオーバーなど、すべての機能を網羅しています。
-
-## クイックスタート
-
-### 基本的な使い方
-
-1. **プロバイダ追加**: 「Add Provider」をクリック → プリセットを選ぶかカスタム設定を作成
-2. **プロバイダ切り替え**:
-   - メイン UI: プロバイダを選択 → 「Enable」をクリック
-   - システムトレイ: プロバイダ名をクリック（即時反映）
-3. **反映**: ターミナルまたは対応する CLI ツールを再起動して適用（Claude Code は再起動不要）
-4. **公式設定に戻す**: 「Official Login」プリセットを追加し、CLI ツールを再起動してログイン/OAuth フローを実行
-
-### MCP、Prompts、Skills & Sessions
-
-- **MCP**: 「MCP」ボタンをクリック → テンプレートまたはカスタム設定でサーバーを追加 → アプリごとの同期をトグルで切り替え
-- **Prompts**: 「Prompts」をクリック → Markdown エディタでプリセットを作成 → 有効化してライブファイルに同期
-- **Skills**: 「Skills」をクリック → GitHub リポジトリを閲覧 → 対応アプリへワンクリックでインストール
-- **Sessions**: 「Sessions」をクリック → 対応するセッションソースの会話履歴を閲覧・検索・復元
-
-> **補足**: 初回起動時に、既存の CLI ツール設定を手動でインポートしてデフォルトプロバイダとして使用できます。
-
-## ダウンロード & インストール
-
-### システム要件
-
-- **Windows**: Windows 10 以上
-- **macOS**: macOS 12 (Monterey) 以上
-- **Linux**: Ubuntu 22.04+ / Debian 11+ / Fedora 34+ など主要ディストリビューション
-
-### Windows ユーザー
-
-[Releases](https://github.com/haochen-leo/cc-switch-x/releases) ページから最新版の `CC-Switch-X-v{version}-Windows.msi` インストーラー、またはポータブル版 `CC-Switch-X-v{version}-Windows-Portable.zip` をダウンロード。
-
-### macOS ユーザー
-
-**方法 1: Homebrew**
-
-CC Switch X にはまだ専用の Homebrew Cask がありません。以下の手動ダウンロードを使用するか、ソースからビルドしてください。
-
-**方法 2: 手動ダウンロード**
-
-[Releases](https://github.com/haochen-leo/cc-switch-x/releases) から `CC-Switch-X-v{version}-macOS.dmg`（推奨）または `.zip` をダウンロード。
-
-> **注意**: 開発者アカウント未登録のため、初回起動時に「開発元を確認できません」と表示される場合があります。一度閉じてから「システム設定」→「プライバシーとセキュリティ」→「このまま開く」をクリックしてください。以降は通常通り起動できます。
-
-### Arch Linux ユーザー
-
-CC Switch X にはまだ専用の AUR パッケージがありません。上流の `cc-switch-bin` は公式 CC Switch をインストールするもので、CC Switch X ではありません。
-
-### Linux ユーザー
-
-[Releases](https://github.com/haochen-leo/cc-switch-x/releases) から最新版の Linux ビルドをダウンロード：
-
-- `CC-Switch-X-v{version}-Linux-x86_64.deb`（Debian/Ubuntu）
-- `CC-Switch-X-v{version}-Linux-x86_64.rpm`（Fedora/RHEL/openSUSE）
-- `CC-Switch-X-v{version}-Linux-x86_64.AppImage`（汎用）
-
-> **Flatpak**：公式リリースには含まれていません。`.deb` から自分でビルドできます — 手順は [`flatpak/README.md`](flatpak/README.md) を参照してください。
+MCP、プロンプト、Skills、セッション管理、クラウド同期については[共通マニュアル](docs/user-manual/ja/README.md)をご覧ください。X のパッケージ、保存先、ポートは本ページの説明を参照してください。 [上流の変更履歴](CHANGELOG.md)
 
 <details>
 <summary><strong>アーキテクチャ概要</strong></summary>
@@ -197,7 +141,6 @@ CC Switch X にはまだ専用の AUR パッケージがありません。上流
 
 **コア設計パターン**
 
-- **SSOT** (Single Source of Truth): すべてのデータを `~/.cc-switch-x/cc-switch.db`（SQLite）に集約
 - **二層ストレージ**: 同期データは SQLite、デバイスデータは JSON
 - **双方向同期**: 切り替え時はライブファイルへ書き込み、編集時はアクティブプロバイダから逆同期
 - **アトミック書き込み**: 一時ファイル + rename パターンで設定破損を防止
@@ -220,16 +163,16 @@ CC Switch X にはまだ専用の AUR パッケージがありません。上流
 
 ### 開発環境
 
-- Node.js 18+
-- pnpm 8+
-- Rust 1.85+
-- Tauri CLI 2.8+
+- Node.js 22.12.0 ([`.node-version`](.node-version))
+- pnpm 10.12.3 ([`package.json`](package.json))
+- Rust 1.95 ([`rust-toolchain.toml`](rust-toolchain.toml))
+- Tauri CLI 2 (`pnpm tauri`)
 
 ### 開発コマンド
 
 ```bash
 # 依存関係をインストール
-pnpm install
+pnpm install --frozen-lockfile
 
 # ホットリロード付き開発モード
 pnpm dev
@@ -302,7 +245,7 @@ pnpm test:unit --coverage
 
 **フロントエンド**: React 18 · TypeScript · Vite · TailwindCSS 3.4 · TanStack Query v5 · react-i18next · react-hook-form · zod · shadcn/ui · @dnd-kit
 
-**バックエンド**: Tauri 2.8 · Rust · serde · tokio · thiserror · tauri-plugin-updater/process/dialog/store/log
+**バックエンド**: Tauri 2 · Rust · serde · tokio · thiserror · tauri-plugin-updater/process/dialog/store/log
 
 **テスト**: vitest · MSW · @testing-library/react
 
