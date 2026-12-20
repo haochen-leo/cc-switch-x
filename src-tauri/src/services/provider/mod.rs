@@ -382,6 +382,7 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn capture_refuses_catastrophic_shrink_of_official_master() {
         with_test_home(|state, _home| {
             let db = state.db.as_ref();
@@ -408,6 +409,7 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn capture_skips_identical_and_accepts_normal_evolution() {
         with_test_home(|state, _home| {
             let db = state.db.as_ref();
