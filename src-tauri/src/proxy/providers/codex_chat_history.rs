@@ -82,6 +82,36 @@ impl CodexChatHistoryStore {
         inner.insert_calls(response_id, calls)
     }
 
+    /// 浏览器续调沿用客户端首轮 ID，但普通桥接器已经按物理 ID 保存了工具历史。
+    /// 在同一写锁内先移除物理 ID 的缓存及反向索引，再登记客户端 ID，避免同一次调用
+    /// 同时出现在 R1/R2 下而破坏唯一 call_id 回查；其他响应的同名调用仍保留真实歧义。
+    /// 这里只迁移历史缓存，物理请求 ID、usage 和计费记录均不修改。
+    pub(crate) async fn record_response_for_client(&self, physical_id: &str, response: &Value) {
+        let Some(client_id) = response
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            return;
+        };
+        let calls = response
+            .get("output")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(cached_call_item)
+            .collect::<Vec<_>>();
+        let mut inner = self.inner.write().await;
+        if physical_id != client_id {
+            inner.responses.remove(physical_id);
+            inner.response_order.retain(|id| id != physical_id);
+            inner.remove_response_from_call_index(physical_id);
+        }
+        if !calls.is_empty() {
+            inner.insert_calls(client_id, calls);
+        }
+    }
+
     async fn record_call_item(&self, response_id: Option<&str>, item: &Value) -> bool {
         let Some(call) = cached_call_item(item) else {
             return false;

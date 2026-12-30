@@ -144,6 +144,45 @@ impl ProviderRouter {
     /// - Codex 聚合入口：按统一模型目录中的精确 model 路由到真实 Provider
     /// - 其它非 Claude：等同 `select_providers`，不做模型映射
     /// - Claude 无路由配置：回退默认链路
+    /// 辅助官方协议复用当前官方卡；聚合/第三方投影的原生登录归内置官方卡管理。
+    pub(crate) fn codex_auxiliary_official_provider(&self) -> Result<Option<Provider>, AppError> {
+        if let Some(id) = self.resolve_current_provider_id("codex") {
+            if let Some(provider) = self.db.get_provider_by_id(&id, "codex")? {
+                if crate::proxy::providers::is_codex_official_provider(&provider) {
+                    return Ok(Some(provider));
+                }
+            }
+        }
+        self.db
+            .get_provider_by_id(crate::database::CODEX_OFFICIAL_PROVIDER_ID, "codex")
+    }
+
+    /// 独立搜索/图像协议没有聚合聊天模型。只允许已启用的官方路由，且不覆写其业务 model。
+    pub async fn select_providers_for_standalone_request(
+        &self,
+        body: &Value,
+    ) -> Result<(Vec<Provider>, bool), AppError> {
+        let current = self
+            .resolve_current_provider_id("codex")
+            .map(|id| self.db.get_provider_by_id(&id, "codex"))
+            .transpose()?
+            .flatten();
+        if !current.as_ref().is_some_and(Provider::is_codex_aggregate) {
+            return self.select_providers_for_request_inner("codex", body).await;
+        }
+        let current = current.unwrap();
+        let official_enabled =
+            crate::codex_config::codex_aggregate_has_official_route(&current.settings_config);
+        if official_enabled {
+            if let Some(provider) = self.db.get_provider_by_id("codex-official", "codex")? {
+                return Ok((vec![provider], true));
+            }
+        }
+        Err(AppError::Message(
+            "聚合独立搜索/图像请求需要启用 OpenAI 官方模型路由".into(),
+        ))
+    }
+
     pub async fn select_providers_for_request(
         &self,
         app_type: &str,
@@ -1631,5 +1670,52 @@ mod tests {
         assert!(route_applied);
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].id, "b");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn aggregate_standalone_uses_enabled_official_without_chat_model_mapping() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().unwrap());
+        let mut aggregate = Provider::with_id(
+            "aggregate".into(),
+            "aggregate".into(),
+            json!({"codexAggregateRoutes":{"chat/third":{"providerId":"third","model":"chat"},"gpt-official":{"providerId":"codex-official","model":"gpt-official"}}}),
+            None,
+        );
+        aggregate.meta = Some(ProviderMeta {
+            provider_type: Some("codex_aggregate".into()),
+            ..Default::default()
+        });
+        db.save_provider("codex", &aggregate).unwrap();
+        db.save_provider(
+            "codex",
+            &Provider::with_id("codex-official".into(), "official".into(), json!({}), None),
+        )
+        .unwrap();
+        db.set_current_provider("codex", "aggregate").unwrap();
+        let router = ProviderRouter::new(db.clone());
+        for body in [json!({}), json!({"model":"image-model"})] {
+            let (providers, routed) = router
+                .select_providers_for_standalone_request(&body)
+                .await
+                .unwrap();
+            assert!(routed);
+            assert_eq!(providers.len(), 1);
+            assert_eq!(providers[0].id, "codex-official");
+            assert!(providers[0]
+                .settings_config
+                .get(crate::services::codex_aggregation::CODEX_AGGREGATE_UPSTREAM_MODEL_KEY)
+                .is_none());
+        }
+        aggregate.settings_config["codexAggregateRoutes"]
+            .as_object_mut()
+            .unwrap()
+            .remove("gpt-official");
+        db.save_provider("codex", &aggregate).unwrap();
+        assert!(router
+            .select_providers_for_standalone_request(&json!({}))
+            .await
+            .is_err());
     }
 }

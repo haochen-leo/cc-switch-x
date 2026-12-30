@@ -3,8 +3,10 @@
 //! 提供本地HTTP代理服务，支持多Provider故障转移和请求透传
 
 pub mod body_filter;
+mod browser_completion;
 pub mod cache_injector;
 pub mod circuit_breaker;
+mod compaction_citation;
 pub(crate) mod content_encoding;
 pub mod copilot_optimizer;
 pub mod error;

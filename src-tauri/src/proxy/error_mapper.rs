@@ -29,7 +29,7 @@ pub fn map_proxy_error_to_status(error: &ProxyError) -> u16 {
         ProxyError::Timeout(_) | ProxyError::StreamIdleTimeout(_) => 504,
 
         // 转发失败/连接失败：502 Bad Gateway
-        ProxyError::ForwardFailed(_) => 502,
+        ProxyError::ForwardFailed(_) | ProxyError::ResponseBodyTooLarge(_) => 502,
 
         // 无可用 Provider：503 Service Unavailable
         ProxyError::NoAvailableProvider => 503,
@@ -153,5 +153,25 @@ mod tests {
         assert!(msg.contains("上游错误"));
         assert!(msg.contains("500"));
         assert!(msg.contains("Internal Server Error"));
+    }
+
+    #[test]
+    fn oversized_upstream_body_maps_to_bad_gateway() {
+        assert_eq!(
+            map_proxy_error_to_status(&ProxyError::ResponseBodyTooLarge(128)),
+            502
+        );
+    }
+
+    #[test]
+    fn retry_after_is_returned_on_upstream_errors() {
+        use axum::response::IntoResponse;
+        let response = ProxyError::UpstreamError {
+            status: 429,
+            body: None,
+            retry_after_ms: Some(2001),
+        }
+        .into_response();
+        assert_eq!(response.headers()["retry-after"], "3");
     }
 }

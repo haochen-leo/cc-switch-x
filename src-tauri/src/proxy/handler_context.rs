@@ -101,7 +101,17 @@ impl RequestContext {
         tag: &'static str,
         app_type_str: &'static str,
     ) -> Result<Self, ProxyError> {
-        Self::new_inner(state, body, headers, app_type, tag, app_type_str, false).await
+        Self::new_inner(
+            state,
+            body,
+            headers,
+            app_type,
+            tag,
+            app_type_str,
+            false,
+            false,
+        )
+        .await
     }
 
     /// 创建 Codex compact 请求上下文。
@@ -116,7 +126,35 @@ impl RequestContext {
         tag: &'static str,
         app_type_str: &'static str,
     ) -> Result<Self, ProxyError> {
-        Self::new_inner(state, body, headers, app_type, tag, app_type_str, true).await
+        Self::new_inner(
+            state,
+            body,
+            headers,
+            app_type,
+            tag,
+            app_type_str,
+            true,
+            false,
+        )
+        .await
+    }
+
+    pub async fn new_for_standalone(
+        state: &ProxyState,
+        body: &serde_json::Value,
+        headers: &HeaderMap,
+    ) -> Result<Self, ProxyError> {
+        Self::new_inner(
+            state,
+            body,
+            headers,
+            AppType::Codex,
+            "Codex",
+            "codex",
+            false,
+            true,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -128,6 +166,7 @@ impl RequestContext {
         tag: &'static str,
         app_type_str: &'static str,
         is_compact: bool,
+        is_standalone: bool,
     ) -> Result<Self, ProxyError> {
         let start_time = Instant::now();
         let request_id = uuid::Uuid::new_v4().to_string();
@@ -184,7 +223,12 @@ impl RequestContext {
 
         // 使用共享的 ProviderRouter 选择 Provider（熔断器状态跨请求保持）
         // 注意：只在这里调用一次，结果传递给 forwarder，避免重复消耗 HalfOpen 名额
-        let route_result = if is_compact {
+        let route_result = if is_standalone {
+            state
+                .provider_router
+                .select_providers_for_standalone_request(body)
+                .await
+        } else if is_compact {
             state
                 .provider_router
                 .select_providers_for_compact_request(app_type_str, body)
@@ -420,10 +464,14 @@ pub(crate) fn is_codex_local_compaction_request(body: &serde_json::Value) -> boo
 ///
 /// Codex 本地压缩会回放历史里的 `web_search_call`，但压缩回合本身通常带
 /// `tools: []`；部分第三方 Responses 上游会拒绝“历史引用了工具、请求却没有
-/// 工具定义”的组合。这里只补齐被历史引用的托管搜索定义，并禁止摘要回合发起
-/// 新的工具调用。
+/// 工具定义”的组合。这里只补齐被历史引用的托管搜索定义。
+/// Chat/第三方 Responses 保留工具选择并在末尾约束只生成摘要：百炼会因
+/// `tool_choice: none` 改变工具前缀而丢失缓存。Anthropic 保持原有 none 语义。
 /// 仅在选定第三方协议后调用；OpenAI Responses-Lite 不接受托管 `web_search`。
-pub(crate) fn prepare_codex_local_compaction_request(body: &mut serde_json::Value) -> bool {
+pub(crate) fn prepare_codex_local_compaction_request(
+    body: &mut serde_json::Value,
+    preserve_tool_choice: bool,
+) -> bool {
     if !is_codex_local_compaction_request(body) {
         return false;
     }
@@ -460,7 +508,38 @@ pub(crate) fn prepare_codex_local_compaction_request(body: &mut serde_json::Valu
         .get("tools")
         .and_then(serde_json::Value::as_array)
         .is_some_and(|tools| !tools.is_empty());
-    if has_tools && obj.get("tool_choice").and_then(serde_json::Value::as_str) != Some("none") {
+    if has_tools && preserve_tool_choice {
+        // 只改最后的压缩指令，不改 system、工具或历史消息，保留可复用前缀。
+        const TEXT_ONLY: &str = "Do not call tools. Return only the handoff summary.";
+        if let Some(content) = obj
+            .get_mut("input")
+            .and_then(serde_json::Value::as_array_mut)
+            .and_then(|items| {
+                items.iter_mut().rev().find(|item| {
+                    item.get("type").and_then(serde_json::Value::as_str) == Some("message")
+                        && item.get("role").and_then(serde_json::Value::as_str) == Some("user")
+                })
+            })
+            .and_then(|item| item.get_mut("content"))
+        {
+            match content {
+                serde_json::Value::String(text) if !text.ends_with(TEXT_ONLY) => {
+                    text.push_str("\n\n");
+                    text.push_str(TEXT_ONLY);
+                    changed = true;
+                }
+                serde_json::Value::Array(parts)
+                    if !parts.last().is_some_and(|part| part["text"] == TEXT_ONLY) =>
+                {
+                    parts.push(serde_json::json!({"type": "input_text", "text": TEXT_ONLY}));
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+    } else if has_tools
+        && obj.get("tool_choice").and_then(serde_json::Value::as_str) != Some("none")
+    {
         obj.insert(
             "tool_choice".to_string(),
             serde_json::Value::String("none".to_string()),
@@ -587,7 +666,7 @@ mod tests {
             "tools": []
         });
 
-        assert!(prepare_codex_local_compaction_request(&mut body));
+        assert!(prepare_codex_local_compaction_request(&mut body, false));
         assert_eq!(body["tools"], serde_json::json!([{ "type": "web_search" }]));
         assert_eq!(body["tool_choice"], "none");
     }
@@ -605,10 +684,45 @@ mod tests {
             "tool_choice": "auto"
         });
 
-        assert!(prepare_codex_local_compaction_request(&mut body));
+        assert!(prepare_codex_local_compaction_request(&mut body, false));
         assert_eq!(body["tools"][0]["name"], "shell");
         assert_eq!(body["tools"][1]["type"], "web_search");
         assert_eq!(body["tool_choice"], "none");
+    }
+
+    #[test]
+    fn local_compaction_preserves_tool_choice_and_history_for_prefix_cache() {
+        for content in [
+            serde_json::json!("You are performing a CONTEXT CHECKPOINT COMPACTION."),
+            serde_json::json!([{"type": "input_text", "text": "You are performing a CONTEXT CHECKPOINT COMPACTION."}]),
+        ] {
+            for choice in [
+                None,
+                Some(serde_json::json!("auto")),
+                Some(serde_json::json!("none")),
+            ] {
+                let mut body = serde_json::json!({
+                    "input": [
+                        {"type": "message", "role": "user", "content": "Original history"},
+                        {"type": "message", "role": "user", "content": content}
+                    ],
+                    "tools": [{"type": "function", "name": "shell"}],
+                    "parallel_tool_calls": true
+                });
+                if let Some(choice) = choice {
+                    body["tool_choice"] = choice;
+                }
+                let original = body.clone();
+                assert!(prepare_codex_local_compaction_request(&mut body, true));
+                assert_eq!(body.get("tool_choice"), original.get("tool_choice"));
+                assert_eq!(body["tools"], original["tools"]);
+                assert_eq!(body["parallel_tool_calls"], original["parallel_tool_calls"]);
+                assert_eq!(body["input"][0], original["input"][0]);
+                let prepared = body.clone();
+                assert!(!prepare_codex_local_compaction_request(&mut body, true));
+                assert_eq!(body, prepared);
+            }
+        }
     }
 
     #[test]
@@ -622,7 +736,7 @@ mod tests {
         });
         let original = body.clone();
 
-        assert!(!prepare_codex_local_compaction_request(&mut body));
+        assert!(!prepare_codex_local_compaction_request(&mut body, true));
         assert_eq!(body, original);
     }
 

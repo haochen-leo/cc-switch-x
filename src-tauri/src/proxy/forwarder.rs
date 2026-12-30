@@ -37,11 +37,11 @@ use futures::StreamExt;
 use http::Extensions;
 use serde_json::Value;
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::Manager;
 use tokio::sync::RwLock;
 
 const PROXY_AUTH_PLACEHOLDER: &str = "PROXY_MANAGED";
-const DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS: u64 = 60;
 const MEDIA_OCR_TIMEOUT_SECS: u64 = 120;
 
 fn codex_bearer_access_token(headers: &http::HeaderMap) -> Option<&str> {
@@ -101,6 +101,51 @@ fn validate_codex_official_authorization(
             Ok(())
         }
     }
+}
+
+pub(crate) async fn validate_codex_official_request(
+    provider: &Provider,
+    headers: &http::HeaderMap,
+    app_handle: Option<&tauri::AppHandle>,
+) -> Result<(), ProxyError> {
+    let (expected_chatgpt_account_id, managed_session_matches) = match provider
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.managed_account_id_for("codex_oauth"))
+    {
+        Some(local_account_id) => {
+            let app_handle = app_handle.ok_or_else(|| {
+                ProxyError::AuthError("Codex OAuth 认证不可用（无 AppHandle）".to_string())
+            })?;
+            let codex_state = app_handle.state::<CodexOAuthState>();
+            let chatgpt_account_id = codex_state
+                .0
+                .chatgpt_account_id_for_account(&local_account_id)
+                .await
+                .map_err(|error| {
+                    ProxyError::AuthError(format!("Codex OAuth 账号解析失败: {error}"))
+                })?;
+            let session_matches = match codex_bearer_access_token(headers) {
+                Some(access_token) => crate::codex_config::codex_live_auth_matches_managed_request(
+                    &local_account_id,
+                    access_token,
+                )
+                .map_err(|error| {
+                    ProxyError::AuthError(format!("Codex OAuth 会话校验失败: {error}"))
+                })?,
+                None => false,
+            };
+            (Some(chatgpt_account_id), Some(session_matches))
+        }
+        None => (None, None),
+    };
+    validate_codex_official_authorization(
+        headers,
+        provider,
+        expected_chatgpt_account_id.as_deref(),
+        managed_session_matches,
+    )?;
+    Ok(())
 }
 
 pub struct ForwardResult {
@@ -207,6 +252,8 @@ pub struct RequestForwarder {
     retry_429_max_retries: u32,
     /// 上游 HTTP 429 指数退避初始等待时间（毫秒）。
     retry_429_initial_delay_ms: u64,
+    /// 当前 attempt 实际出站字段；不能仅凭原始请求/工具缓存推测是否发送了 tool_choice。
+    sent_tool_choice: std::sync::atomic::AtomicBool,
 }
 
 impl RequestForwarder {
@@ -436,6 +483,7 @@ impl RequestForwarder {
             retry_429_enabled,
             retry_429_max_retries,
             retry_429_initial_delay_ms,
+            sent_tool_choice: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -635,6 +683,46 @@ impl RequestForwarder {
         result.map(|mut fr| {
             fr.connection_guard = Some(guard);
             fr
+        })
+    }
+
+    /// 为浏览器收尾补取正文，只向已经成功的供应商发送一次请求。
+    ///
+    /// 调用方保留原请求的连接 guard 和计时起点；这里复用正常的模型映射、协议
+    /// 转换、鉴权及缓存注入，但不重新选路、不申请探测名额，也不重置客户端计数。
+    /// 失败直接交回出口守卫，禁止叠加 429、整流或故障转移重试。
+    pub(crate) async fn forward_browser_completion(
+        &self,
+        provider: &Provider,
+        endpoint: &str,
+        body: &Value,
+        headers: &axum::http::HeaderMap,
+        extensions: &Extensions,
+    ) -> Result<ForwardResult, ProxyError> {
+        let adapter = get_adapter(&AppType::Codex)
+            .ok_or_else(|| ProxyError::Internal("Codex adapter unavailable".into()))?;
+        let body = self.apply_pre_send_optimizers(&AppType::Codex, body, provider);
+        let (response, claude_api_format, outbound_model, codex_responses_transform) = self
+            .forward(
+                &AppType::Codex,
+                &http::Method::POST,
+                provider,
+                endpoint,
+                &body,
+                headers,
+                extensions,
+                adapter.as_ref(),
+                true,
+                false,
+            )
+            .await?;
+        Ok(ForwardResult {
+            response,
+            provider: provider.clone(),
+            claude_api_format,
+            outbound_model,
+            codex_responses_transform,
+            connection_guard: None,
         })
     }
 
@@ -1573,45 +1661,7 @@ impl RequestForwarder {
             && super::providers::is_codex_official_provider(provider);
 
         if codex_official_auth_passthrough {
-            let (expected_chatgpt_account_id, managed_session_matches) = match provider
-                .meta
-                .as_ref()
-                .and_then(|meta| meta.managed_account_id_for("codex_oauth"))
-            {
-                Some(local_account_id) => {
-                    let app_handle = self.app_handle.as_ref().ok_or_else(|| {
-                        ProxyError::AuthError("Codex OAuth 认证不可用（无 AppHandle）".to_string())
-                    })?;
-                    let codex_state = app_handle.state::<CodexOAuthState>();
-                    let chatgpt_account_id = codex_state
-                        .0
-                        .chatgpt_account_id_for_account(&local_account_id)
-                        .await
-                        .map_err(|error| {
-                            ProxyError::AuthError(format!("Codex OAuth 账号解析失败: {error}"))
-                        })?;
-                    let session_matches = match codex_bearer_access_token(headers) {
-                        Some(access_token) => {
-                            crate::codex_config::codex_live_auth_matches_managed_request(
-                                &local_account_id,
-                                access_token,
-                            )
-                            .map_err(|error| {
-                                ProxyError::AuthError(format!("Codex OAuth 会话校验失败: {error}"))
-                            })?
-                        }
-                        None => false,
-                    };
-                    (Some(chatgpt_account_id), Some(session_matches))
-                }
-                None => (None, None),
-            };
-            validate_codex_official_authorization(
-                headers,
-                provider,
-                expected_chatgpt_account_id.as_deref(),
-                managed_session_matches,
-            )?;
+            validate_codex_official_request(provider, headers, self.app_handle.as_ref()).await?;
         }
 
         let mapped_body =
@@ -1950,7 +2000,10 @@ impl RequestForwarder {
         // Preserve compaction tool handling on the Chat/Anthropic bridges.
         // Native Responses applies it only for the selected third-party dialect.
         if codex_responses_to_chat || codex_responses_to_anthropic {
-            super::handler_context::prepare_codex_local_compaction_request(&mut mapped_body);
+            super::handler_context::prepare_codex_local_compaction_request(
+                &mut mapped_body,
+                codex_responses_to_chat,
+            );
         }
 
         // 转换请求体（如果需要）
@@ -2752,6 +2805,12 @@ impl RequestForwarder {
             provider,
         );
         payload_capture.record_upstream_request(&target_for_log, &body_bytes);
+        self.sent_tool_choice.store(
+            filtered_body
+                .get("tool_choice")
+                .is_some_and(|value| !value.is_null()),
+            std::sync::atomic::Ordering::Relaxed,
+        );
 
         // 确保 content-type 存在
         if !ordered_headers.contains_key(http::header::CONTENT_TYPE) {
@@ -2759,6 +2818,14 @@ impl RequestForwarder {
                 http::header::CONTENT_TYPE,
                 http::HeaderValue::from_static("application/json"),
             );
+        }
+
+        // 非官方转发先剥离客户端携带的 OpenAI 账号身份头，防止账号信息泄露给第三方；
+        // 再应用目标供应商卡片显式配置的本地覆盖头，保证合法的 OpenAI-Project / OpenAI-Organization 不被误删。
+        if matches!(app_type, AppType::Codex | AppType::GrokBuild)
+            && !codex_official_auth_passthrough
+        {
+            strip_openai_account_headers(&mut ordered_headers);
         }
 
         apply_local_proxy_header_overrides(
@@ -2792,11 +2859,9 @@ impl RequestForwarder {
             short_value_hash(Some(&filtered_body))
         );
 
-        // 0 表示不启用应用级超时，但对「等待响应头」保留 60 秒兜底：
-        // 远端接受连接后不回响应头视为无响应，及时断开；响应头已返回说明上游在
-        // 正常生成，不再用该兜底限制响应体/流式输出。
-        let timeout = if self.non_streaming_timeout.is_zero() {
-            std::time::Duration::from_secs(DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS)
+        // 0 始终表示禁用应用级超时；首包和非流式配置分别控制响应头等待。
+        let timeout = if request_is_streaming {
+            self.streaming_first_byte_timeout
         } else {
             self.non_streaming_timeout
         };
@@ -2824,46 +2889,21 @@ impl RequestForwarder {
             log::debug!(
                 "[Forwarder] Using pooled reqwest client (preserve_exact_header_case={preserve_exact_header_case}, socks_proxy={is_socks_proxy})"
             );
-            let client = super::http_client::get();
+            let client =
+                super::http_client::get_for_forwarding().map_err(ProxyError::ConfigError)?;
             let mut request = client.request(method.clone(), &url);
-            if request_is_streaming {
-                // reqwest 的 timeout 是整请求超时；流式请求交给 response_processor
-                // 的首包/静默期超时控制，避免长流被总时长误杀。
-                request = request.timeout(std::time::Duration::from_secs(24 * 60 * 60));
-            } else if !self.non_streaming_timeout.is_zero() {
-                // 显式配置的非流式超时：整请求总时限（含响应体读取）。
+            if !request_is_streaming && !self.non_streaming_timeout.is_zero() {
                 request = request.timeout(self.non_streaming_timeout);
             }
             for (key, value) in &ordered_headers {
                 request = request.header(key, value);
             }
             let send = request.body(body_bytes).send();
-            let send_result = if request_is_streaming {
-                let header_timeout = if self.streaming_first_byte_timeout.is_zero() {
-                    timeout
-                } else {
-                    self.streaming_first_byte_timeout
-                };
-                tokio::time::timeout(header_timeout, send)
-                    .await
-                    .map_err(|_| {
-                        ProxyError::Timeout(format!(
-                            "流式响应首包超时: {}s（上游未返回响应头）",
-                            header_timeout.as_secs()
-                        ))
-                    })?
-            } else if self.non_streaming_timeout.is_zero() {
-                // 未配置总时限：只对等待响应头做兜底超时，send() 返回即拿到响应头，
-                // 之后的响应体读取不受此限制。
-                tokio::time::timeout(timeout, send).await.map_err(|_| {
-                    ProxyError::Timeout(format!(
-                        "上游无响应超时: {}s（未返回响应头）",
-                        timeout.as_secs()
-                    ))
-                })?
-            } else {
-                send.await
-            };
+            let send_result = super::hyper_client::timeout_if_enabled(timeout, send)
+                .await
+                .map_err(|_| {
+                    ProxyError::Timeout(format!("上游响应头等待超时: {}s", timeout.as_secs()))
+                })?;
             let reqwest_resp = send_result.map_err(map_reqwest_send_error)?;
             ProxyResponse::Reqwest(reqwest_resp)
         } else {
@@ -2931,7 +2971,7 @@ impl RequestForwarder {
             // 自动解压 feature，这里拿到的是原始字节；不解压的话，压缩过的错误体会
             // 在 from_utf8 处变成非 UTF-8 而被丢弃，隐藏掉上游的限流/鉴权等详情。
             let encoding = get_content_encoding(response.headers());
-            let raw = response.bytes_with_limit(MAX_RESPONSE_BODY_BYTES).await?;
+            let raw = self.read_validation_body(response).await?;
             let decoded = match encoding {
                 Some(encoding) => {
                     match decompress_body_with_limit(&encoding, &raw, MAX_RESPONSE_BODY_BYTES) {
@@ -3055,6 +3095,23 @@ impl RequestForwarder {
             || super::providers::is_codex_official_provider(provider)
             || !matches!(error, ProxyError::UpstreamError { status: 400, .. })
             || !super::handler_context::is_codex_local_compaction_request(body)
+            || !self
+                .sent_tool_choice
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return false;
+        }
+        let message = match error {
+            ProxyError::UpstreamError {
+                body: Some(message),
+                ..
+            } => message.to_ascii_lowercase(),
+            _ => return false,
+        };
+        if !message.contains("tool_choice")
+            || message.contains("context_length_exceeded")
+            || message.contains("context length")
+            || message.contains("maximum context")
         {
             return false;
         }
@@ -3152,6 +3209,19 @@ impl RequestForwarder {
         Ok(ProxyResponse::buffered(status, headers, body))
     }
 
+    async fn read_validation_body(&self, response: ProxyResponse) -> Result<Bytes, ProxyError> {
+        let timeout = if self.non_streaming_timeout.is_zero() {
+            Duration::from_secs(600)
+        } else {
+            self.non_streaming_timeout
+        };
+        tokio::time::timeout(timeout, response.bytes_with_limit(MAX_RESPONSE_BODY_BYTES))
+            .await
+            .map_err(|_| {
+                ProxyError::Timeout(format!("上游响应体读取超时: {}s", timeout.as_secs()))
+            })?
+    }
+
     /// Some Chat/Anthropic-compatible gateways return an error envelope with
     /// HTTP 2xx. Validate it inside the retry loop so the request can fail over to
     /// the next provider; the response transformer runs too late for that.
@@ -3162,7 +3232,7 @@ impl RequestForwarder {
         let status = response.status();
         let headers = response.headers().clone();
         let encoding = get_content_encoding(&headers);
-        let raw = response.bytes_with_limit(MAX_RESPONSE_BODY_BYTES).await?;
+        let raw = self.read_validation_body(response).await?;
         let decoded = match encoding {
             Some(encoding) => {
                 match decompress_body_with_limit(&encoding, &raw, MAX_RESPONSE_BODY_BYTES) {
@@ -3174,7 +3244,7 @@ impl RequestForwarder {
         };
 
         if let Some(message) = codex_bridge_error_envelope_message(&decoded) {
-            return Err(ProxyError::TransformError(format!(
+            return Err(ProxyError::ForwardFailed(format!(
                 "Codex upstream returned a 2xx error envelope: {message}"
             )));
         }
@@ -3189,7 +3259,7 @@ impl RequestForwarder {
         let status = response.status();
         let headers = response.headers().clone();
         let encoding = get_content_encoding(&headers);
-        let raw = response.bytes_with_limit(MAX_RESPONSE_BODY_BYTES).await?;
+        let raw = self.read_validation_body(response).await?;
         let decoded = match encoding {
             Some(encoding) => {
                 match decompress_body_with_limit(&encoding, &raw, MAX_RESPONSE_BODY_BYTES) {
@@ -3201,7 +3271,7 @@ impl RequestForwarder {
         };
 
         if let Some(message) = responses_error_envelope_message(&decoded) {
-            return Err(ProxyError::TransformError(format!(
+            return Err(ProxyError::ForwardFailed(format!(
                 "Responses upstream returned a 2xx failure: {message}"
             )));
         }
@@ -3828,7 +3898,7 @@ fn inspect_responses_json_document(buffer: &str) -> Option<Result<(), ProxyError
     }
     let _: Value = serde_json::from_str(trimmed).ok()?;
     if let Some(message) = responses_error_envelope_message(trimmed.as_bytes()) {
-        return Some(Err(ProxyError::TransformError(format!(
+        return Some(Err(ProxyError::ForwardFailed(format!(
             "Responses upstream returned a 2xx failure: {message}"
         ))));
     }
@@ -3879,7 +3949,7 @@ fn inspect_responses_start_event(block: &str) -> Option<Result<(), ProxyError>> 
             .or_else(|| error.get("code").and_then(Value::as_str))
             .or_else(|| response.get("status").and_then(Value::as_str))
             .unwrap_or("upstream_error");
-        return Some(Err(ProxyError::TransformError(format!(
+        return Some(Err(ProxyError::ForwardFailed(format!(
             "Responses upstream {error_type}: {message}"
         ))));
     }
@@ -3897,7 +3967,7 @@ fn inspect_responses_start_event(block: &str) -> Option<Result<(), ProxyError>> 
                 .and_then(Value::as_str)
                 .or_else(|| error.get("code").and_then(Value::as_str))
                 .unwrap_or("upstream_error");
-            Some(Err(ProxyError::TransformError(format!(
+            Some(Err(ProxyError::ForwardFailed(format!(
                 "Responses upstream {error_type}: {message}"
             ))))
         }
@@ -4262,13 +4332,34 @@ fn should_force_identity_encoding(
     is_streaming_request(endpoint, body, headers)
 }
 
+fn strip_openai_account_headers(headers: &mut http::HeaderMap) {
+    for name in [
+        "chatgpt-account-id",
+        "openai-organization",
+        "openai-project",
+    ] {
+        headers.remove(name);
+    }
+}
+
 fn map_reqwest_send_error(error: reqwest::Error) -> ProxyError {
-    if error.is_timeout() {
-        ProxyError::Timeout(format!("上游请求超时: {}", error.without_url()))
-    } else if error.is_connect() {
-        ProxyError::ForwardFailed(format!("上游连接失败: {}", error.without_url()))
+    use std::error::Error;
+    let is_timeout = error.is_timeout();
+    let is_connect = error.is_connect();
+    let error = error.without_url();
+    let mut details = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        details.push_str(": ");
+        details.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    if is_timeout {
+        ProxyError::Timeout(format!("上游请求超时: {details}"))
+    } else if is_connect {
+        ProxyError::ForwardFailed(format!("上游连接失败: {details}"))
     } else {
-        ProxyError::ForwardFailed(format!("上游请求发送失败: {}", error.without_url()))
+        ProxyError::ForwardFailed(format!("上游请求发送失败: {details}"))
     }
 }
 
@@ -4599,6 +4690,7 @@ mod tests {
     use crate::provider::LocalProxyRequestOverrides;
     use axum::http::header::{HeaderValue, ACCEPT};
     use axum::http::HeaderMap;
+    use axum::response::IntoResponse;
     use bytes::Bytes;
     use http::StatusCode;
     use serde_json::json;
@@ -4657,6 +4749,7 @@ mod tests {
             retry_429_enabled: true,
             retry_429_max_retries: 2,
             retry_429_initial_delay_ms: 2_000,
+            sent_tool_choice: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -5565,7 +5658,7 @@ mod tests {
         );
         assert!(matches!(
             inspect_responses_start_event(failed),
-            Some(Err(ProxyError::TransformError(message))) if message.contains("boom")
+            Some(Err(ProxyError::ForwardFailed(message))) if message.contains("boom")
         ));
 
         let delta = concat!(
@@ -5593,7 +5686,7 @@ mod tests {
             r#"{"status":"failed","error":{"message":"backend unavailable"}}"#,
         );
         assert!(
-            matches!(failed, Some(Err(ProxyError::TransformError(message))) if message.contains("backend unavailable"))
+            matches!(failed, Some(Err(ProxyError::ForwardFailed(message))) if message.contains("backend unavailable"))
         );
     }
 
@@ -6548,6 +6641,8 @@ mod tests {
                 Some(true),
             )
             .await;
+        fwd.sent_tool_choice
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let error = ProxyError::UpstreamError {
             status: 400,
             body: Some("tool_choice requires tools".into()),
@@ -6662,5 +6757,166 @@ mod tests {
         assert!(result.is_ok(), "media retry should succeed");
         assert_eq!(requests.load(Ordering::SeqCst), 2);
         assert_eq!(fwd.status.read().await.failover_count, 0);
+    }
+
+    #[tokio::test]
+    async fn real_loopback_disabled_timeouts_survive_sixty_and_six_hundred_seconds() {
+        for (streaming, path, configured, elapsed, succeeds) in [
+            (true, "/v1/responses", 0, 601, true),
+            (false, "/v1/responses/compact", 0, 601, true),
+            (true, "/v1/responses", 90, 89, true),
+            (true, "/v1/responses", 90, 91, false),
+            (false, "/v1/responses/compact", 45, 46, false),
+        ] {
+            let started = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handler = {
+                let started = started.clone();
+                let release = release.clone();
+                move || {
+                    let started = started.clone();
+                    let release = release.clone();
+                    async move {
+                        started.notify_one();
+                        release.notified().await;
+                        if streaming {
+                            ([("content-type","text/event-stream")], "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n").into_response()
+                        } else {
+                            axum::Json(json!({"id":"r","object":"response","status":"completed","output":[]})).into_response()
+                        }
+                    }
+                }
+            };
+            let server = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    axum::Router::new().route(path, axum::routing::post(handler)),
+                )
+                .await
+                .unwrap();
+            });
+            let task = tokio::spawn(async move {
+                let mut fwd = test_forwarder(
+                    Duration::from_secs(configured),
+                    Duration::from_secs(configured),
+                );
+                fwd.suppress_current_provider_sync = true;
+                let provider = test_provider_with_models(
+                    "p",
+                    "p",
+                    json!({"base_url":format!("http://{addr}/v1"),"auth":{"OPENAI_API_KEY":"local-test"}}),
+                );
+                fwd.db.save_provider("codex", &provider).unwrap();
+                fwd.forward_with_retry(
+                    &AppType::Codex,
+                    http::Method::POST,
+                    path,
+                    json!({"model":"m","input":"hello","stream":streaming}),
+                    HeaderMap::new(),
+                    Extensions::new(),
+                    vec![provider],
+                )
+                .await
+            });
+            started.notified().await;
+            // 连接与真实请求已抵达本地上游后推进 Tokio 时钟，避免用 10 分钟墙钟时间测超时。
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(elapsed)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            if succeeds {
+                assert!(
+                    !task.is_finished(),
+                    "disabled/within configured deadline: {path} elapsed={elapsed}"
+                );
+            }
+            release.notify_one();
+            tokio::time::resume();
+            let result = task.await.unwrap();
+            if succeeds {
+                assert!(
+                    result.is_ok(),
+                    "{path} elapsed={elapsed}: {:?}",
+                    result.err().map(|e| e.error)
+                );
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(ForwardError {
+                        error: ProxyError::Timeout(_),
+                        ..
+                    })
+                ));
+            }
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn compaction_retry_requires_sent_tool_choice_and_specific_error() {
+        let fwd = test_forwarder(Duration::ZERO, Duration::ZERO);
+        let provider = test_provider_with_models("p", "p", json!({"api_format":"openai_chat"}));
+        let body = json!({"model":"m","tools":[{"type":"function","name":"exec"}],"tool_choice":"auto","input":[{"type":"message","role":"user","content":"You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary."}]});
+        for (sent, message, expected) in [
+            (false, "unsupported tool_choice", false),
+            (true, "context_length_exceeded tool_choice", false),
+            (true, "invalid unrelated parameter", false),
+            (true, "unsupported tool_choice", true),
+        ] {
+            fwd.sent_tool_choice
+                .store(sent, std::sync::atomic::Ordering::Relaxed);
+            let error = ProxyError::UpstreamError {
+                status: 400,
+                body: Some(message.into()),
+                retry_after_ms: None,
+            };
+            assert_eq!(
+                fwd.should_retry_compaction_without_tool_choice(
+                    &AppType::Codex,
+                    &provider,
+                    "/v1/responses",
+                    &body,
+                    false,
+                    &error
+                )
+                .await,
+                expected,
+                "{message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn send_failure_retains_transport_source_chain() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            let _ = socket.read(&mut buf).await;
+        });
+        let error = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(format!("http://{addr}/"))
+            .body("payload")
+            .send()
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        let message = map_reqwest_send_error(error).to_string();
+        assert!(message.contains("error sending request"));
+        assert!(
+            message.contains("connection")
+                || message.contains("closed")
+                || message.contains("reset"),
+            "{message}"
+        );
+        assert!(!message.contains(&addr.to_string()));
     }
 }

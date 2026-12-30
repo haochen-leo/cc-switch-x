@@ -4136,9 +4136,20 @@ impl ProxyService {
         provider: Option<&Provider>,
         unify_session_history: bool,
     ) -> Result<String, String> {
-        if provider.is_some_and(Provider::is_codex_aggregate) {
-            return crate::codex_config::apply_codex_aggregate_proxy_route(toml_str, proxy_url)
-                .map_err(|e| format!("生成 Codex 聚合接管配置失败: {e}"));
+        if let Some(aggregate_provider) = provider.filter(|p| p.is_codex_aggregate()) {
+            // 与代理独立搜索选路共用同一官方路由判定：仅当聚合路由实际包含
+            // codex-official 时声明 supports_standalone_web_search = true，
+            // 避免 Responses-Lite 官方模型丢失 web.run，也避免无官方路由时暴露必返 400 的入口。
+            let supports_standalone_web_search =
+                crate::codex_config::codex_aggregate_has_official_route(
+                    &aggregate_provider.settings_config,
+                );
+            return crate::codex_config::apply_codex_aggregate_proxy_route(
+                toml_str,
+                proxy_url,
+                supports_standalone_web_search,
+            )
+            .map_err(|e| format!("生成 Codex 聚合接管配置失败: {e}"));
         }
 
         if provider.is_some_and(crate::proxy::providers::is_codex_official_provider) {
@@ -8299,37 +8310,63 @@ wire_api = "chat"
         });
         let proxy_url = "http://127.0.0.1:5000/v1";
 
-        for unified in [false, true] {
-            let output = ProxyService::apply_codex_proxy_toml_config_for_provider(
-                "experimental_bearer_token = \"PROXY_MANAGED\"\n",
-                proxy_url,
-                Some(&provider),
-                unified,
-            )
-            .expect("apply aggregate proxy config");
-            let parsed: toml::Value = toml::from_str(&output).expect("valid aggregate route");
-            let route =
-                &parsed["model_providers"][crate::codex_config::CC_SWITCH_CODEX_MODEL_PROVIDER_ID];
+        for (has_official_route, expected_standalone_web_search) in [(false, false), (true, true)] {
+            provider.settings_config = if has_official_route {
+                json!({
+                    "auth": {},
+                    "config": "",
+                    "codexAggregateRoutes": {
+                        "gpt-6.3-astra": {
+                            "providerId": crate::database::CODEX_OFFICIAL_PROVIDER_ID,
+                            "model": "gpt-6.3-astra"
+                        }
+                    }
+                })
+            } else {
+                json!({
+                    "auth": {},
+                    "config": "",
+                    "codexAggregateRoutes": {
+                        "qwen4-max/dashscope-chat": {
+                            "providerId": "dashscope-chat",
+                            "model": "qwen4-max"
+                        }
+                    }
+                })
+            };
 
-            assert_eq!(
-                parsed["model_provider"].as_str(),
-                Some(crate::codex_config::CC_SWITCH_CODEX_MODEL_PROVIDER_ID)
-            );
-            assert_eq!(route["base_url"].as_str(), Some(proxy_url));
-            assert_eq!(
-                route["name"].as_str(),
-                Some(crate::codex_config::CC_SWITCH_CODEX_AGGREGATE_PROVIDER_NAME)
-            );
-            assert_eq!(route["requires_openai_auth"].as_bool(), Some(true));
-            assert_eq!(
-                route["supports_standalone_web_search"].as_bool(),
-                Some(true)
-            );
-            assert_eq!(route["supports_websockets"].as_bool(), Some(false));
-            assert!(parsed.get("experimental_bearer_token").is_none());
-            assert!(crate::codex_config::codex_config_has_official_proxy_route(
-                &output
-            ));
+            for unified in [false, true] {
+                let output = ProxyService::apply_codex_proxy_toml_config_for_provider(
+                    "experimental_bearer_token = \"PROXY_MANAGED\"\n",
+                    proxy_url,
+                    Some(&provider),
+                    unified,
+                )
+                .expect("apply aggregate proxy config");
+                let parsed: toml::Value = toml::from_str(&output).expect("valid aggregate route");
+                let route = &parsed["model_providers"]
+                    [crate::codex_config::CC_SWITCH_CODEX_MODEL_PROVIDER_ID];
+
+                assert_eq!(
+                    parsed["model_provider"].as_str(),
+                    Some(crate::codex_config::CC_SWITCH_CODEX_MODEL_PROVIDER_ID)
+                );
+                assert_eq!(route["base_url"].as_str(), Some(proxy_url));
+                assert_eq!(
+                    route["name"].as_str(),
+                    Some(crate::codex_config::CC_SWITCH_CODEX_AGGREGATE_PROVIDER_NAME)
+                );
+                assert_eq!(route["requires_openai_auth"].as_bool(), Some(true));
+                assert_eq!(
+                    route["supports_standalone_web_search"].as_bool(),
+                    Some(expected_standalone_web_search)
+                );
+                assert_eq!(route["supports_websockets"].as_bool(), Some(false));
+                assert!(parsed.get("experimental_bearer_token").is_none());
+                assert!(crate::codex_config::codex_config_has_official_proxy_route(
+                    &output
+                ));
+            }
         }
     }
 

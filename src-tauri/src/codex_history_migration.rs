@@ -1808,6 +1808,7 @@ base_url = "https://aihubmix.example/v1"
                 crate::codex_config::apply_codex_aggregate_proxy_route(
                     "",
                     "http://127.0.0.1:15722/v1",
+                    false,
                 )
                 .expect("aggregate")
             };

@@ -101,6 +101,7 @@ pub async fn get_status(State(state): State<ProxyState>) -> Result<Json<ProxySta
 /// its bundled catalog; instead relay the probe to the official backend, the
 /// same Authorization passthrough used by the chat raw-relay routes.
 pub async fn handle_models(
+    State(state): State<ProxyState>,
     request: axum::extract::Request,
 ) -> Result<axum::response::Response, ProxyError> {
     let config_dir = crate::codex_config::get_codex_config_dir();
@@ -127,6 +128,7 @@ pub async fn handle_models(
         .is_some_and(codex_live_config_is_official_takeover)
     {
         return handle_codex_official_raw_relay(
+            &state,
             request,
             CodexOfficialRawRelayBase::CodexBackend,
             "models",
@@ -147,31 +149,7 @@ pub async fn handle_models(
 /// OAuth，这正是透传所需的凭据）。第三方投影要么带 `model_catalog_json`（在
 /// 上方已返回），要么 `requires_openai_auth = false`。
 fn codex_live_config_is_official_takeover(config_text: &str) -> bool {
-    let Ok(doc) = config_text.parse::<toml_edit::DocumentMut>() else {
-        return false;
-    };
-    let Some(provider_id) = doc.get("model_provider").and_then(|item| item.as_str()) else {
-        return false;
-    };
-    let Some(table) = doc
-        .get("model_providers")
-        .and_then(|item| item.get(provider_id))
-        .and_then(|item| item.as_table_like())
-    else {
-        return false;
-    };
-    let requires_openai_auth = table
-        .get("requires_openai_auth")
-        .and_then(|item| item.as_bool())
-        .unwrap_or(false);
-    if !requires_openai_auth {
-        return false;
-    }
-    let base_url = table
-        .get("base_url")
-        .and_then(|item| item.as_str())
-        .unwrap_or("");
-    base_url.contains("127.0.0.1") || base_url.contains("localhost")
+    crate::codex_config::codex_config_has_official_proxy_route(config_text)
 }
 
 #[derive(Clone, Copy)]
@@ -190,9 +168,11 @@ impl CodexOfficialRawRelayBase {
 }
 
 pub async fn handle_codex_memories_trace_summarize(
+    State(state): State<ProxyState>,
     request: axum::extract::Request,
 ) -> Result<axum::response::Response, ProxyError> {
     handle_codex_official_raw_relay(
+        &state,
         request,
         CodexOfficialRawRelayBase::CodexBackend,
         "memories/trace_summarize",
@@ -201,9 +181,11 @@ pub async fn handle_codex_memories_trace_summarize(
 }
 
 pub async fn handle_codex_realtime_calls(
+    State(state): State<ProxyState>,
     request: axum::extract::Request,
 ) -> Result<axum::response::Response, ProxyError> {
     handle_codex_official_raw_relay(
+        &state,
         request,
         CodexOfficialRawRelayBase::CodexBackend,
         "realtime/calls",
@@ -212,10 +194,12 @@ pub async fn handle_codex_realtime_calls(
 }
 
 pub async fn handle_codex_files(
+    State(state): State<ProxyState>,
     request: axum::extract::Request,
 ) -> Result<axum::response::Response, ProxyError> {
     let upstream_path = codex_files_upstream_path(request.uri())?;
     handle_codex_official_raw_relay(
+        &state,
         request,
         CodexOfficialRawRelayBase::ChatGptBackend,
         &upstream_path,
@@ -238,6 +222,7 @@ pub async fn handle_codex_realtime_websocket_unsupported(
 }
 
 async fn handle_codex_official_raw_relay(
+    state: &ProxyState,
     request: axum::extract::Request,
     base: CodexOfficialRawRelayBase,
     upstream_path: &str,
@@ -249,6 +234,19 @@ async fn handle_codex_official_raw_relay(
     let extensions = parts.extensions;
 
     validate_codex_raw_relay_authorization(&incoming_headers)?;
+    // 辅助 raw-relay 也要校验当前托管官方账号，不能绕过 Responses 主链路的身份绑定。
+    if let Some(provider) = state
+        .provider_router
+        .codex_auxiliary_official_provider()
+        .map_err(|e| ProxyError::DatabaseError(e.to_string()))?
+    {
+        super::forwarder::validate_codex_official_request(
+            &provider,
+            &incoming_headers,
+            state.app_handle.as_ref(),
+        )
+        .await?;
+    }
 
     let body_bytes = req_body
         .collect()
@@ -1313,6 +1311,9 @@ pub async fn handle_grokbuild_responses(
     .await
 }
 
+/// 编排 Responses 请求的选路、协议归一化和客户端收尾。
+/// 仅 Codex 普通浏览器回合进入兼容守卫；Grok Build、压缩及官方契约沿用旧链路。
+/// 续调固定成功供应商，复用原上下文，不重启客户端计数或故障转移预算。
 async fn handle_responses_for_app(
     state: ProxyState,
     request: axum::extract::Request,
@@ -1345,7 +1346,14 @@ async fn handle_responses_for_app(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let codex_tool_context = transform_codex_chat::build_codex_tool_context_from_request(&body);
+    let protect_compaction = matches!(app_type, AppType::Codex)
+        && ctx.is_compact
+        && super::handler_context::is_codex_local_compaction_request(&body);
 
+    let browser_request = (matches!(app_type, AppType::Codex)
+        && !ctx.is_compact
+        && super::browser_completion::request_is_eligible(&body))
+    .then(|| (body.clone(), headers.clone(), extensions.clone()));
     let mut result =
         match forward_responses_request(&state, &ctx, method, &endpoint, body, headers, extensions)
             .await
@@ -1360,48 +1368,225 @@ async fn handle_responses_for_app(
             }
         };
 
+    // 仅浏览器当前回合保留续调材料；普通请求不复制历史，也不进入正文检测。
+    let browser_request = browser_request.filter(|_| {
+        !super::providers::is_codex_official_provider(&result.provider)
+            && (super::providers::should_convert_codex_responses_to_chat(
+                &result.provider,
+                &endpoint,
+            ) || super::providers::should_convert_codex_responses_to_anthropic(
+                &result.provider,
+                &endpoint,
+            ) || !super::providers::codex_native_responses_uses_openai_private_contract(
+                &result.provider,
+                result.outbound_model.as_deref(),
+            ))
+    });
+    let connection_guard = browser_request
+        .as_ref()
+        .and_then(|_| result.connection_guard.take());
+    let browser_tool_context = browser_request.as_ref().map(|_| codex_tool_context.clone());
+    let response = normalize_codex_response_attempt(
+        result,
+        &mut ctx,
+        &state,
+        is_stream,
+        &endpoint,
+        codex_tool_context,
+    )
+    .await?;
+    if let Some((original, headers, extensions)) = browser_request {
+        let codex_tool_context =
+            browser_tool_context.expect("browser request keeps its tool context");
+        let timeout = if ctx.app_config.auto_failover_enabled {
+            ctx.app_config.non_streaming_timeout as u64
+        } else {
+            0
+        };
+        let deadline = (!is_stream && timeout > 0).then(|| {
+            tokio::time::Instant::from_std(ctx.start_time + std::time::Duration::from_secs(timeout))
+        });
+        let idle_timeout = ctx.streaming_timeout_config().idle_timeout;
+        let capture = payload_capture::PayloadCaptureContext::from_request(&state, &ctx);
+        // 成功计数已由首轮转发完成；出口只在逻辑失败时修正一次，并为 Chat
+        // 将最终工具历史关联到客户端响应 ID，不改两轮物理 usage 和连接生命周期。
+        let observer = super::browser_completion::CompletionObserver::new(
+            state.status.clone(),
+            super::providers::should_convert_codex_responses_to_chat(&ctx.provider, &endpoint)
+                .then(|| state.codex_chat_history.clone()),
+        );
+        let response = super::browser_completion::guard_response(
+            response,
+            is_stream,
+            connection_guard,
+            deadline,
+            idle_timeout,
+            observer,
+            move |previous| async move {
+                let forwarder = ctx.create_forwarder(&state);
+                let mut body = super::browser_completion::continuation_request(original, &previous);
+                // 续调沿用成功 attempt 的真实模型，避免客户端聚合别名再次触发选路。
+                if let Some(model) = &ctx.outbound_model {
+                    body["model"] = model.clone().into();
+                }
+                match forwarder
+                    .forward_browser_completion(
+                        &ctx.provider,
+                        &endpoint,
+                        &body,
+                        &headers,
+                        &extensions,
+                    )
+                    .await
+                {
+                    Ok(result) => {
+                        normalize_codex_response_attempt(
+                            result,
+                            &mut ctx,
+                            &state,
+                            is_stream,
+                            &endpoint,
+                            codex_tool_context,
+                        )
+                        .await
+                    }
+                    Err(error) => {
+                        log_forward_error(&state, &ctx, is_stream, &error);
+                        build_codex_proxy_error_response(&ctx, &endpoint, &error)
+                    }
+                }
+            },
+        )
+        .await?;
+        // 各物理调用保留原有采集；这里再记录真正发给客户端的拆分/合并结果，
+        // 避免排障时把第一轮仅标记的中间响应误认为最终交付。关闭采集时不再包流。
+        if !capture.enabled() {
+            return Ok(response);
+        }
+        let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let (parts, body) = response.into_parts();
+        let stream = payload_capture::capture_stream(
+            body.into_data_stream()
+                .map(|result| result.map_err(std::io::Error::other)),
+            capture,
+            "client_response",
+            status,
+            content_type,
+        );
+        return Ok(axum::response::Response::from_parts(
+            parts,
+            axum::body::Body::from_stream(stream),
+        ));
+    }
+    if protect_compaction && response.status().is_success() {
+        protect_local_compaction_response(response, is_stream).await
+    } else {
+        Ok(response)
+    }
+}
+
+/// 将一次成功转发归一化成 Codex Responses；普通回合与补取正文共用同一链路。
+///
+/// usage 和工具历史仍在各物理调用内记录，出口守卫只重排客户端事件，不能吞掉
+/// 第一次已消费的 tokens。续调由调用方持有连接 guard，不另建客户端请求周期。
+async fn normalize_codex_response_attempt(
+    mut result: ForwardResult,
+    ctx: &mut RequestContext,
+    state: &ProxyState,
+    is_stream: bool,
+    endpoint: &str,
+    codex_tool_context: transform_codex_chat::CodexToolContext,
+) -> Result<axum::response::Response, ProxyError> {
     let connection_guard = result.connection_guard.take();
     let codex_responses_transform = result.codex_responses_transform.take();
     ctx.outbound_model = result.outbound_model.take();
     ctx.provider = result.provider;
     let response = result.response;
-
-    if super::providers::should_convert_codex_responses_to_anthropic(&ctx.provider, &endpoint) {
-        return handle_codex_anthropic_to_responses_transform(
+    if super::providers::should_convert_codex_responses_to_anthropic(&ctx.provider, endpoint) {
+        handle_codex_anthropic_to_responses_transform(
             response,
-            &ctx,
-            &state,
+            ctx,
+            state,
             is_stream,
             connection_guard,
             codex_tool_context,
         )
-        .await;
-    }
-
-    if super::providers::should_convert_codex_responses_to_chat(&ctx.provider, &endpoint) {
-        return handle_codex_chat_to_responses_transform(
+        .await
+    } else if super::providers::should_convert_codex_responses_to_chat(&ctx.provider, endpoint) {
+        handle_codex_chat_to_responses_transform(
             response,
-            &ctx,
-            &state,
+            ctx,
+            state,
             is_stream,
             connection_guard,
             codex_tool_context,
         )
-        .await;
+        .await
+    } else {
+        let transform_context = codex_responses_transform.ok_or_else(|| {
+            ProxyError::Internal(
+                "Native Responses success missing attempt transform context".into(),
+            )
+        })?;
+        handle_codex_native_responses_transform(
+            response,
+            ctx,
+            state,
+            is_stream,
+            connection_guard,
+            transform_context,
+        )
+        .await
     }
+}
 
-    let transform_context = codex_responses_transform.ok_or_else(|| {
-        ProxyError::Internal("Native Responses success missing attempt transform context".into())
-    })?;
-    handle_codex_native_responses_transform(
-        response,
-        &ctx,
-        &state,
-        is_stream,
-        connection_guard,
-        transform_context,
-    )
-    .await
+async fn protect_local_compaction_response(
+    response: axum::response::Response,
+    requested_stream: bool,
+) -> Result<axum::response::Response, ProxyError> {
+    let is_json = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("application/json"));
+    let is_sse = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("text/event-stream"))
+        || (requested_stream && !is_json);
+    let (mut parts, body) = response.into_parts();
+    strip_entity_headers_for_rebuilt_body(&mut parts.headers);
+    let body = if is_sse {
+        let stream = body
+            .into_data_stream()
+            .map(|result| result.map_err(std::io::Error::other));
+        axum::body::Body::from_stream(super::compaction_citation::guard_stream(stream))
+    } else {
+        let bytes = axum::body::to_bytes(body, super::hyper_client::MAX_RESPONSE_BODY_BYTES)
+            .await
+            .map_err(|e| ProxyError::ForwardFailed(format!("读取压缩响应失败: {e}")))?;
+        match serde_json::from_slice::<Value>(&bytes) {
+            Ok(mut value) => {
+                super::compaction_citation::sanitize_response(&mut value);
+                if !super::compaction_citation::response_has_assistant_summary(&value) {
+                    return Err(ProxyError::ForwardFailed(
+                        "本地压缩响应未包含有效助手摘要".to_string(),
+                    ));
+                }
+                axum::body::Body::from(
+                    serde_json::to_vec(&value).map_err(|e| ProxyError::Internal(e.to_string()))?,
+                )
+            }
+            Err(_) => axum::body::Body::from(bytes),
+        }
+    };
+    Ok(axum::response::Response::from_parts(parts, body))
 }
 
 /// 处理 /v1/responses/compact 请求（OpenAI Responses Compact API - Codex CLI 透传）
@@ -1465,8 +1650,7 @@ async fn handle_codex_standalone_passthrough(
     let body: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| ProxyError::InvalidRequest(format!("Failed to parse request body: {e}")))?;
 
-    let mut ctx =
-        RequestContext::new(&state, &body, &headers, AppType::Codex, "Codex", "codex").await?;
+    let mut ctx = RequestContext::new_for_standalone(&state, &body, &headers).await?;
     let endpoint = endpoint_with_query(&uri, canonical_endpoint);
 
     let forwarder = ctx.create_forwarder(&state);
@@ -1559,6 +1743,9 @@ async fn handle_responses_compact_for_app(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let codex_tool_context = transform_codex_chat::build_codex_tool_context_from_request(&body);
+    let protect_compaction = matches!(app_type, AppType::Codex)
+        && ctx.is_compact
+        && super::handler_context::is_codex_local_compaction_request(&body);
 
     let mut result =
         match forward_responses_request(&state, &ctx, method, &endpoint, body, headers, extensions)
@@ -1580,8 +1767,11 @@ async fn handle_responses_compact_for_app(
     ctx.provider = result.provider;
     let response = result.response;
 
-    if super::providers::should_convert_codex_responses_to_anthropic(&ctx.provider, &endpoint) {
-        return handle_codex_anthropic_to_responses_transform(
+    let response = if super::providers::should_convert_codex_responses_to_anthropic(
+        &ctx.provider,
+        &endpoint,
+    ) {
+        handle_codex_anthropic_to_responses_transform(
             response,
             &ctx,
             &state,
@@ -1589,11 +1779,9 @@ async fn handle_responses_compact_for_app(
             connection_guard,
             codex_tool_context,
         )
-        .await;
-    }
-
-    if super::providers::should_convert_codex_responses_to_chat(&ctx.provider, &endpoint) {
-        return handle_codex_chat_to_responses_transform(
+        .await?
+    } else if super::providers::should_convert_codex_responses_to_chat(&ctx.provider, &endpoint) {
+        handle_codex_chat_to_responses_transform(
             response,
             &ctx,
             &state,
@@ -1601,21 +1789,28 @@ async fn handle_responses_compact_for_app(
             connection_guard,
             codex_tool_context,
         )
-        .await;
+        .await?
+    } else {
+        let transform_context = codex_responses_transform.ok_or_else(|| {
+            ProxyError::Internal(
+                "Native Responses success missing attempt transform context".into(),
+            )
+        })?;
+        handle_codex_native_responses_transform(
+            response,
+            &ctx,
+            &state,
+            is_stream,
+            connection_guard,
+            transform_context,
+        )
+        .await?
+    };
+    if protect_compaction && response.status().is_success() {
+        protect_local_compaction_response(response, is_stream).await
+    } else {
+        Ok(response)
     }
-
-    let transform_context = codex_responses_transform.ok_or_else(|| {
-        ProxyError::Internal("Native Responses success missing attempt transform context".into())
-    })?;
-    handle_codex_native_responses_transform(
-        response,
-        &ctx,
-        &state,
-        is_stream,
-        connection_guard,
-        transform_context,
-    )
-    .await
 }
 
 async fn forward_responses_request(
@@ -1627,71 +1822,18 @@ async fn forward_responses_request(
     headers: HeaderMap,
     extensions: Extensions,
 ) -> Result<ForwardResult, ForwardError> {
-    let forwarder = ctx.create_forwarder(state);
-    let providers = ctx.get_providers();
-    if !ctx.is_compact {
-        return forwarder
-            .forward_with_retry(
-                &ctx.app_type,
-                method,
-                endpoint,
-                body,
-                headers,
-                extensions,
-                providers,
-            )
-            .await;
-    }
-
-    // 本地压缩走 /responses，但候选链须复用 /responses/compact 的语义：
-    // 即使普通故障转移关闭，遇到小模型上下文超限等候选错误也要继续尝试。
-    let provider_count = providers.len();
-    for (index, provider) in providers.into_iter().enumerate() {
-        match forwarder
-            .forward_with_retry(
-                &ctx.app_type,
-                method.clone(),
-                endpoint,
-                body.clone(),
-                headers.clone(),
-                extensions.clone(),
-                vec![provider],
-            )
-            .await
-        {
-            Ok(result) => return Ok(result),
-            Err(err) => {
-                if index + 1 < provider_count && compact_fallback_error_is_retryable(&err.error) {
-                    log::warn!(
-                        "[{}] Compact 降级候选失败，继续下一个模型: provider={}, error={}",
-                        ctx.tag,
-                        err.provider.as_ref().unwrap_or(&ctx.provider).name,
-                        err.error
-                    );
-                    continue;
-                }
-                return Err(err);
-            }
-        }
-    }
-    Err(ForwardError {
-        error: ProxyError::NoAvailableProvider,
-        provider: None,
-    })
-}
-
-fn compact_fallback_error_is_retryable(error: &ProxyError) -> bool {
-    matches!(
-        error,
-        ProxyError::ForwardFailed(_)
-            | ProxyError::ProviderUnhealthy(_)
-            | ProxyError::UpstreamError { .. }
-            | ProxyError::ConfigError(_)
-            | ProxyError::TransformError(_)
-            | ProxyError::Timeout(_)
-            | ProxyError::StreamIdleTimeout(_)
-            | ProxyError::AuthError(_)
-    )
+    // 与普通请求共用一个重试/熔断/计数周期；压缩不能在外层重置重试预算。
+    ctx.create_forwarder(state)
+        .forward_with_retry(
+            &ctx.app_type,
+            method,
+            endpoint,
+            body,
+            headers,
+            extensions,
+            ctx.get_providers(),
+        )
+        .await
 }
 
 /// Apply the attempt-scoped native Responses restore pipeline. `/responses`
@@ -1745,7 +1887,15 @@ async fn handle_codex_native_responses_transform(
             usage_collector,
             ctx.streaming_timeout_config(),
             connection_guard,
-            Some(capture.clone()),
+            None,
+        );
+        // 正文采集独立于 usage/超时处理，在终态 Drop 时提交已采集内容，不能依赖 EOF。
+        let logged_stream = payload_capture::capture_stream(
+            logged_stream,
+            capture,
+            "client_response",
+            status.as_u16(),
+            Some("text/event-stream".into()),
         );
         return builder
             .body(axum::body::Body::from_stream(logged_stream))
@@ -1964,7 +2114,15 @@ async fn handle_codex_chat_to_responses_transform(
             usage_collector,
             ctx.streaming_timeout_config(),
             connection_guard,
-            Some(capture.clone()),
+            None,
+        );
+        // 使用可在 Drop 收尾的采集器，避免浏览器出口释放物理流后丢失本轮正文。
+        let logged_stream = payload_capture::capture_stream(
+            logged_stream,
+            capture,
+            "client_response",
+            status.as_u16(),
+            Some("text/event-stream".into()),
         );
 
         let mut headers = axum::http::HeaderMap::new();
@@ -2361,7 +2519,15 @@ fn build_codex_bridge_sse_response(
         usage_collector,
         ctx.streaming_timeout_config(),
         connection_guard,
-        Some(capture),
+        None,
+    );
+    // 桥接器与原生出口共用可在 Drop 收尾的正文采集，不改变 usage 和连接守卫。
+    let logged_stream = payload_capture::capture_stream(
+        logged_stream,
+        capture,
+        "client_response",
+        status.as_u16(),
+        Some("text/event-stream".into()),
     );
 
     let mut headers = axum::http::HeaderMap::new();
@@ -2479,8 +2645,15 @@ fn build_codex_proxy_error_response(
         ProxyError::Internal(format!("Failed to serialize proxy error: {e}"))
     })?;
 
-    axum::response::Response::builder()
-        .status(status)
+    let mut builder = axum::response::Response::builder().status(status);
+    if let ProxyError::UpstreamError {
+        retry_after_ms: Some(ms),
+        ..
+    } = error
+    {
+        builder = builder.header("retry-after", ms.div_ceil(1000).to_string());
+    }
+    builder
         .header(
             axum::http::header::CONTENT_TYPE,
             axum::http::HeaderValue::from_static("application/json"),
@@ -3438,9 +3611,8 @@ mod tests {
     use super::{
         body_looks_like_sse, chat_sse_to_response_value, classify_body_for_diagnostics,
         codex_live_config_is_official_takeover, codex_proxy_error_json,
-        compact_fallback_error_is_retryable, responses_sse_stream_to_anthropic_message,
-        responses_sse_to_response_value, should_use_claude_transform_streaming, transform,
-        upstream_body_parse_error,
+        responses_sse_stream_to_anthropic_message, responses_sse_to_response_value,
+        should_use_claude_transform_streaming, transform, upstream_body_parse_error,
     };
     use crate::proxy::ProxyError;
     use bytes::Bytes;
@@ -3456,9 +3628,10 @@ mod tests {
 model_provider = "custom"
 
 [model_providers.custom]
-name = "custom"
+name = "OpenAI"
 base_url = "http://127.0.0.1:15721/v1"
 wire_api = "responses"
+supports_websockets = false
 requires_openai_auth = true
 "#;
         assert!(codex_live_config_is_official_takeover(official));
@@ -4199,20 +4372,6 @@ data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\"}}\n
     }
 
     #[test]
-    fn compact_fallback_retries_model_specific_upstream_errors() {
-        assert!(compact_fallback_error_is_retryable(
-            &ProxyError::UpstreamError {
-                status: 404,
-                body: Some("Not Found".to_string()),
-                retry_after_ms: None,
-            }
-        ));
-        assert!(!compact_fallback_error_is_retryable(
-            &ProxyError::InvalidRequest("invalid compact history".to_string())
-        ));
-    }
-
-    #[test]
     fn codex_proxy_413_points_to_upstream_not_local_proxy() {
         // 模拟上游渠道商 nginx 因 client_max_body_size 返回的 413 HTML 页面
         // （见 issue #666：长上下文 / 大图 / 大日志撞上游体积上限）
@@ -4343,5 +4502,18 @@ data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\"}}\n
         let wire = std::str::from_utf8(&body).unwrap();
         assert!(wire.contains("event: response.output_text.delta"));
         assert!(wire.contains("答案"));
+    }
+
+    #[test]
+    fn official_default_takeover_and_ipv6_use_shared_detection() {
+        assert!(codex_live_config_is_official_takeover(
+            "openai_base_url = \"http://[::1]:15721/v1\"\n"
+        ));
+        assert!(codex_live_config_is_official_takeover(
+            "model_provider = \"openai\"\nopenai_base_url = \"http://127.0.0.1:15721/v1\"\n"
+        ));
+        assert!(!codex_live_config_is_official_takeover(
+            "openai_base_url = \"https://api.openai.com/v1\"\n"
+        ));
     }
 }

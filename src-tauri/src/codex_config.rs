@@ -1518,7 +1518,7 @@ const CODEX_REASONING_LEVEL_DESCRIPTIONS: &[(&str, &str)] = &[
     ("high", "Greater reasoning depth for complex problems"),
     ("xhigh", "Extra high reasoning depth for complex problems"),
     ("max", "Maximum reasoning depth for the hardest problems"),
-    ("ultra", "Ultra reasoning depth"),
+    ("ultra", "Maximum reasoning with automatic task delegation"),
 ];
 
 fn codex_reasoning_level_description(effort: &str) -> Option<&'static str> {
@@ -2675,6 +2675,9 @@ pub fn prepare_codex_config_text_with_model_catalog(
 
     if let Some(catalog) = codex_model_catalog_from_settings(settings, config_text, profile)? {
         let mut config_text = set_codex_model_catalog_json_field(config_text, Some(&catalog_path))?;
+        // 仅自动确保桌面端白名单包含 `max`；不自动向 `[desktop].enabled-reasoning-efforts`
+        // 写入 `ultra`，因为 `ultra` 会触发 Codex 客户端主动派发子 Agent，
+        // 白名单开关应交由用户在 Codex 桌面端自行控制，避免用户关闭后下次同步被强行写回。
         if catalog_supports_reasoning_effort(&catalog, CODEX_REASONING_EFFORT_MAX) {
             config_text =
                 ensure_codex_desktop_reasoning_effort(&config_text, CODEX_REASONING_EFFORT_MAX)?;
@@ -3757,10 +3760,33 @@ fn codex_unified_official_provider_table() -> toml_edit::Table {
     codex_official_provider_table(None)
 }
 
-fn codex_aggregate_provider_table(base_url: &str) -> toml_edit::Table {
+/// 判断 Codex 聚合供应商的路由表中是否存在指向 `codex-official` 的有效路由。
+///
+/// 该判定与独立搜索/图像转发选路（`select_providers_for_standalone_request`）共用：
+/// 仅当聚合路由实际包含官方模型时才允许声明 `supports_standalone_web_search = true`，
+/// 避免过滤掉全部官方模型后仍暴露 `web.run` 导致 `/alpha/search` 必返 400，
+/// 也避免无条件写 `false` 导致 `use_responses_lite = true` 官方新模型丢失搜索工具。
+pub fn codex_aggregate_has_official_route(settings_config: &serde_json::Value) -> bool {
+    settings_config
+        .get("codexAggregateRoutes")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|routes| {
+            routes.values().any(|route| {
+                route.get("providerId").and_then(serde_json::Value::as_str)
+                    == Some(crate::database::CODEX_OFFICIAL_PROVIDER_ID)
+            })
+        })
+}
+
+fn codex_aggregate_provider_table(
+    base_url: &str,
+    supports_standalone_web_search: bool,
+) -> toml_edit::Table {
     let mut table = codex_official_provider_table(Some(base_url));
     table["name"] = toml_edit::value(CC_SWITCH_CODEX_AGGREGATE_PROVIDER_NAME);
-    table["supports_standalone_web_search"] = toml_edit::value(true);
+    // 独立 Alpha Search 由聚合路由中是否实际启用 codex-official 决定：
+    // Responses-Lite 官方模型不接受托管 web_search，只能通过 web.run（/alpha/search）搜索。
+    table["supports_standalone_web_search"] = toml_edit::value(supports_standalone_web_search);
     table
 }
 
@@ -3828,13 +3854,14 @@ pub fn apply_codex_official_proxy_route(
 pub fn apply_codex_aggregate_proxy_route(
     config_text: &str,
     proxy_base_url: &str,
+    supports_standalone_web_search: bool,
 ) -> Result<String, AppError> {
     // 聚合包含第三方协议转换，始终用 custom；保留独立 name，继续走本地压缩。
     apply_codex_native_auth_proxy_route(
         config_text,
         proxy_base_url,
         true,
-        codex_aggregate_provider_table(proxy_base_url),
+        codex_aggregate_provider_table(proxy_base_url, supports_standalone_web_search),
     )
 }
 
@@ -4906,6 +4933,41 @@ enabled-reasoning-efforts = ["low", "medium", "high", "xhigh"]
     }
 
     #[test]
+    #[serial]
+    fn catalog_ultra_does_not_force_enable_ultra_for_codex_desktop() {
+        let _home = CodexLiveTestHome::new();
+        let settings = json!({
+            "modelCatalog": {
+                "models": [{
+                    "model": "deepseek-v4.1-flash-1214"
+                }]
+            }
+        });
+
+        let config = prepare_codex_config_text_with_model_catalog(
+            &settings,
+            "model = \"deepseek-v4.1-flash-1214\"\n",
+            CodexCatalogToolProfile::RoutedAggregate,
+        )
+        .unwrap();
+        let parsed: toml::Value = toml::from_str(&config).unwrap();
+        let efforts = parsed
+            .get("desktop")
+            .and_then(|desktop| desktop.get("enabled-reasoning-efforts"))
+            .and_then(toml::Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .collect::<Vec<_>>();
+
+        assert!(efforts.contains(&CODEX_REASONING_EFFORT_MAX));
+        assert!(
+            !efforts.contains(&"ultra"),
+            "CC Switch 不应强行向 [desktop].enabled-reasoning-efforts 写入 ultra，由用户自行控制"
+        );
+    }
+
+    #[test]
     fn catalog_supports_reasoning_effort_detects_model_level_max() {
         let catalog = json!({
             "models": [
@@ -5096,9 +5158,12 @@ supports_websockets = false
 
     #[test]
     fn aggregate_proxy_route_keeps_models_on_proxy_and_realtime_on_official() {
-        let output =
-            apply_codex_aggregate_proxy_route("model = \"gpt-5.4\"\n", "http://127.0.0.1:15721/v1")
-                .expect("apply aggregate proxy route");
+        let output = apply_codex_aggregate_proxy_route(
+            "model = \"gpt-5.4\"\n",
+            "http://127.0.0.1:15721/v1",
+            true,
+        )
+        .expect("apply aggregate proxy route");
         let doc: toml::Value = toml::from_str(&output).expect("parse output");
 
         let provider = &doc["model_providers"][CC_SWITCH_CODEX_MODEL_PROVIDER_ID];
@@ -5196,7 +5261,7 @@ experimental_bearer_token = "relay-key"
 
         for output in [
             apply_codex_official_proxy_route(input, proxy, true).expect("unified official"),
-            apply_codex_aggregate_proxy_route(&direct_bucket, proxy).expect("aggregate"),
+            apply_codex_aggregate_proxy_route(&direct_bucket, proxy, false).expect("aggregate"),
         ] {
             let doc: toml::Value = toml::from_str(&output).expect("parse custom");
             assert_eq!(doc["model_provider"].as_str(), Some("custom"));
@@ -7742,8 +7807,8 @@ base_url = "https://production.api/v1"
             .filter_map(|level| level.get("effort").and_then(Value::as_str))
             .collect();
         assert!(
-            !third_party_efforts.contains(&"ultra"),
-            "third-party template must not advertise OpenAI-only ultra reasoning"
+            third_party_efforts.contains(&"ultra"),
+            "三方通用模板默认应包含 ultra，以便用户在启用桌面端 ultra 开关后触发 Codex 自动子 Agent 委派（出站由客户端与代理映射到 max）"
         );
         assert_eq!(
             models[1]

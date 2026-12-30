@@ -236,6 +236,18 @@ impl ProxyResponse {
     }
 }
 
+/// Duration::ZERO 与请求上下文的约定一致：不启动超时计时器。
+pub(crate) async fn timeout_if_enabled<F: std::future::Future>(
+    duration: std::time::Duration,
+    future: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    if duration.is_zero() {
+        Ok(future.await)
+    } else {
+        tokio::time::timeout(duration, future).await
+    }
+}
+
 /// Send an HTTP request with header-case preservation.
 ///
 /// Uses a two-tier strategy:
@@ -285,7 +297,7 @@ pub async fn send_request(
         .filter(|cases| !cases.cases.is_empty())
     {
         // Primary path: use raw write + hyper handshake for exact header casing
-        let result = tokio::time::timeout(
+        let result = timeout_if_enabled(
             timeout,
             send_raw_request(&uri, &method, &headers, original_cases, &body, proxy_url),
         )
@@ -316,7 +328,7 @@ pub async fn send_request(
     *req.extensions_mut() = original_extensions;
 
     let client = global_hyper_client();
-    let resp = tokio::time::timeout(timeout, client.request(req))
+    let resp = timeout_if_enabled(timeout, client.request(req))
         .await
         .map_err(|_| ProxyError::Timeout(format!("请求超时: {}s", timeout.as_secs())))?
         .map_err(|e| ProxyError::ForwardFailed(format!("上游请求失败: {e}")))?;

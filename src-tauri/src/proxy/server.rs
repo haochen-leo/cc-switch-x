@@ -572,7 +572,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn codex_compaction_retries_candidates_with_normal_failover_disabled() {
+    async fn codex_compaction_respects_disabled_failover() {
         let _home = crate::test_support::TestHome::new();
         let captured = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
         let failure_status = Arc::new(std::sync::atomic::AtomicU16::new(400));
@@ -688,32 +688,32 @@ mod tests {
                 true,
                 "retired/model",
                 400,
-                vec!["gpt-5.6-luna", "test-flash"],
-                true,
+                vec!["gpt-5.6-luna"],
+                false,
             ),
             (
                 "/v1/responses",
                 true,
                 "retired/model",
                 401,
-                vec!["gpt-5.6-luna", "test-flash"],
-                true,
+                vec!["gpt-5.6-luna"],
+                false,
             ),
             (
                 "/v1/responses",
                 true,
                 "retired/model",
                 429,
-                vec!["gpt-5.6-luna", "gpt-5.6-luna", "test-flash"],
-                true,
+                vec!["gpt-5.6-luna", "gpt-5.6-luna"],
+                false,
             ),
             (
                 "/v1/responses/compact",
                 true,
                 "retired/model",
                 400,
-                vec!["gpt-5.6-luna", "test-flash"],
-                true,
+                vec!["gpt-5.6-luna"],
+                false,
             ),
             (
                 "/v1/responses",
@@ -786,23 +786,29 @@ mod tests {
         let _home = crate::test_support::TestHome::new();
         let captured = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
         let reject_tool_choice_none = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reject_tool_choice_auto = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let upstream = {
             let captured = captured.clone();
             let reject_tool_choice_none = reject_tool_choice_none.clone();
+            let reject_tool_choice_auto = reject_tool_choice_auto.clone();
             move |uri: axum::http::Uri, axum::Json(body): axum::Json<Value>| {
                 let captured = captured.clone();
                 let reject_tool_choice_none = reject_tool_choice_none.clone();
+                let reject_tool_choice_auto = reject_tool_choice_auto.clone();
                 async move {
                     let path = uri.path().to_string();
                     captured.lock().await.push((path.clone(), body.clone()));
-                    if reject_tool_choice_none.load(std::sync::atomic::Ordering::Relaxed)
-                        && body.get("tool_choice").and_then(Value::as_str) == Some("none")
+                    if (reject_tool_choice_none.load(std::sync::atomic::Ordering::Relaxed)
+                        && (body["tool_choice"] == "none"
+                            || body["tool_choice"] == json!({"type": "none"})))
+                        || (reject_tool_choice_auto.load(std::sync::atomic::Ordering::Relaxed)
+                            && body["tool_choice"] == "auto")
                     {
                         return (
                             StatusCode::BAD_REQUEST,
                             axum::Json(json!({
                                 "error": {
-                                    "message": "Invalid request Error: tool_choice=none not supported",
+                                    "message": "Invalid request Error: tool_choice not supported",
                                     "type": "invalid_request_error"
                                 }
                             })),
@@ -935,7 +941,7 @@ mod tests {
                 "tools": sample_tools,
                 "tool_choice": "auto",
                 "parallel_tool_calls": true,
-                "input": [{"type": "message", "role": "user", "content": "Run a check."}]
+                "input": [{"type": "message", "id": "msg_history", "role": "user", "content": "Run a check."}]
             })
         };
         let compact_body = |model: &str, session_key: &str| {
@@ -943,10 +949,11 @@ mod tests {
                 "model": model,
                 "prompt_cache_key": session_key,
                 "tools": [],
+                "tool_choice": "auto",
                 "parallel_tool_calls": false,
                 "input": [
-                    {"type": "message", "role": "user", "content": "Run a check."},
-                    {"type": "message", "role": "user", "content": "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary."}
+                    {"type": "message", "id": "msg_history", "role": "user", "content": "Run a check."},
+                    {"type": "message", "id": "msg_compact", "role": "user", "content": "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary."}
                 ]
             })
         };
@@ -981,23 +988,45 @@ mod tests {
             assert_eq!(reqs[1].0, "/v1/chat/completions");
             assert_eq!(reqs[1].1["tools"], reqs[0].1["tools"]);
             assert_eq!(reqs[1].1["parallel_tool_calls"], true);
-            assert_eq!(reqs[1].1["tool_choice"], "none");
+            assert_eq!(reqs[1].1["tool_choice"], reqs[0].1["tool_choice"]);
+            let prefix = reqs[0].1["messages"].as_array().unwrap();
+            let compact = reqs[1].1["messages"].as_array().unwrap();
+            assert_eq!(&compact[..prefix.len()], prefix);
+            assert!(compact.last().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .ends_with("Do not call tools. Return only the handoff summary."));
         }
 
-        // 2. Chat bridge 400 retry without tool_choice when upstream rejects tool_choice="none"
+        // 2. Chat compaction never injects none, even when the upstream rejects it.
         reject_tool_choice_none.store(true, std::sync::atomic::Ordering::Relaxed);
         captured.lock().await.clear();
         let retry_resp = post_codex(compact_body("qwen4-max", "sess-chat-1")).await;
         assert!(retry_resp.status().is_success());
         {
             let reqs = captured.lock().await;
-            assert_eq!(reqs.len(), 2);
-            assert_eq!(reqs[0].1["tool_choice"], "none");
-            assert!(reqs[1].1.get("tool_choice").is_none());
-            assert_eq!(reqs[1].1["parallel_tool_calls"], true);
-            assert_eq!(reqs[1].1["tools"], reqs[0].1["tools"]);
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(reqs[0].1["tool_choice"], "auto");
+            assert_eq!(reqs[0].1["parallel_tool_calls"], true);
         }
         reject_tool_choice_none.store(false, std::sync::atomic::Ordering::Relaxed);
+
+        // Preserve the existing compatibility retry for gateways rejecting auto too.
+        reject_tool_choice_auto.store(true, std::sync::atomic::Ordering::Relaxed);
+        captured.lock().await.clear();
+        assert!(post_codex(compact_body("qwen4-max", "sess-chat-1"))
+            .await
+            .status()
+            .is_success());
+        {
+            let reqs = captured.lock().await;
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(reqs[0].1["tool_choice"], "auto");
+            assert!(reqs[1].1.get("tool_choice").is_none());
+            assert_eq!(reqs[1].1["tools"], reqs[0].1["tools"]);
+            assert_eq!(reqs[1].1["messages"], reqs[0].1["messages"]);
+        }
+        reject_tool_choice_auto.store(false, std::sync::atomic::Ordering::Relaxed);
 
         // 3. Anthropic bridge: normal -> local compaction restores exact tools & omits disable_parallel_tool_use
         db.set_current_provider("codex", "anthropic-provider")
@@ -1023,6 +1052,22 @@ mod tests {
                 .is_none());
         }
 
+        // Anthropic retains its existing one-time compatibility retry.
+        reject_tool_choice_none.store(true, std::sync::atomic::Ordering::Relaxed);
+        captured.lock().await.clear();
+        assert!(post_codex(compact_body("claude-sonnet-4-5", "sess-anth-1"))
+            .await
+            .status()
+            .is_success());
+        {
+            let reqs = captured.lock().await;
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(reqs[0].1["tool_choice"], json!({"type": "none"}));
+            assert!(reqs[1].1.get("tool_choice").is_none());
+            assert_eq!(reqs[1].1["tools"], reqs[0].1["tools"]);
+        }
+        reject_tool_choice_none.store(false, std::sync::atomic::Ordering::Relaxed);
+
         // 4. Third-party native Responses: normal -> local compaction restores exact tools & parallel_tool_calls
         db.set_current_provider("codex", "native-provider").unwrap();
         captured.lock().await.clear();
@@ -1041,7 +1086,14 @@ mod tests {
             assert_eq!(reqs[1].0, "/v1/responses");
             assert_eq!(reqs[1].1["tools"], reqs[0].1["tools"]);
             assert_eq!(reqs[1].1["parallel_tool_calls"], true);
-            assert_eq!(reqs[1].1["tool_choice"], "none");
+            assert_eq!(reqs[1].1["tool_choice"], reqs[0].1["tool_choice"]);
+            let prefix = reqs[0].1["input"].as_array().unwrap();
+            let compact = reqs[1].1["input"].as_array().unwrap();
+            assert_eq!(&compact[..prefix.len()], prefix);
+            assert!(compact.last().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .ends_with("Do not call tools. Return only the handoff summary."));
         }
 
         // 5. OpenAI GPT Responses relay: does NOT restore tools onto local compaction
@@ -1058,10 +1110,124 @@ mod tests {
             let reqs = captured.lock().await;
             assert_eq!(reqs.len(), 2);
             assert_eq!(reqs[1].1["tools"], json!([]));
+            assert_eq!(
+                reqs[1].1["input"],
+                compact_body("gpt-5.6-sol", "sess-gpt-1")["input"]
+            );
         }
 
         proxy.stop().await.unwrap();
         upstream_handle.abort();
+    }
+
+    /// Opt-in real upstream check. Temporary home + in-memory DB keep the probe
+    /// out of the user's provider configuration, request logs and session history.
+    #[tokio::test]
+    #[serial_test::serial]
+    #[ignore = "Requires CC_SWITCH_LIVE_DASHSCOPE_API_KEY; makes three billed upstream requests"]
+    async fn codex_local_compaction_live_dashscope_prefix_cache() {
+        let api_key = std::env::var("CC_SWITCH_LIVE_DASHSCOPE_API_KEY").expect("DashScope API key");
+        let _home = crate::test_support::TestHome::new();
+        let db = Arc::new(Database::memory().unwrap());
+        let mut provider = Provider::with_id(
+            "live-dashscope".into(),
+            "live-dashscope".into(),
+            json!({
+                "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                "auth": {"OPENAI_API_KEY": api_key}
+            }),
+            None,
+        );
+        provider.meta = Some(
+            serde_json::from_value(json!({
+                "apiFormat": "openai_chat",
+                "codexChatReasoning": {
+                    "supportsThinking": true, "supportsEffort": false,
+                    "thinkingParam": "thinking", "outputFormat": "auto"
+                }
+            }))
+            .unwrap(),
+        );
+        db.save_provider("codex", &provider).unwrap();
+        db.set_current_provider("codex", &provider.id).unwrap();
+        let proxy = ProxyServer::new(
+            ProxyConfig {
+                listen_port: 0,
+                enable_logging: false,
+                ..Default::default()
+            },
+            db,
+            None,
+        );
+        let info = proxy.start().await.unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(90))
+            .build()
+            .unwrap();
+        let records = (0..500)
+            .map(|i| {
+                format!(
+                    "Synthetic record {i}: verified calibration value {i:016x}; no pending work.\n"
+                )
+            })
+            .collect::<String>();
+        let mut body = json!({
+            "model": "qwen4-max", "stream": false, "store": false,
+            "prompt_cache_key": uuid::Uuid::new_v4().to_string(),
+            "instructions": "Summarize synthetic data only. Never call tools. Reply in one short sentence.",
+            "input": [{"type": "message", "role": "user", "content": records + "Reply OK only."}],
+            "tools": [{"type": "function", "name": "lookup_record", "parameters": {"type": "object", "properties": {"id": {"type": "integer"}}}}],
+            "tool_choice": "auto", "parallel_tool_calls": true,
+            "reasoning": {"effort": "none"}, "max_output_tokens": 128
+        });
+        for stage in ["cold", "warm", "compact"] {
+            if stage == "compact" {
+                body["stream"] = json!(true);
+                body["tools"] = json!([]);
+                body["parallel_tool_calls"] = json!(false);
+                body["input"].as_array_mut().unwrap().push(json!({
+                    "type": "message", "role": "user",
+                    "content": "You are performing a CONTEXT CHECKPOINT COMPACTION. Summarize in one short sentence."
+                }));
+            }
+            let response = client
+                .post(format!("http://127.0.0.1:{}/v1/responses", info.port))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let raw = response.text().await.unwrap();
+            let result: Value = if stage == "compact" && status.is_success() {
+                raw.lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+                    .find(|event| event["type"] == "response.completed")
+                    .expect("completed compaction SSE")["response"]
+                    .clone()
+            } else {
+                serde_json::from_str(&raw).expect("Responses JSON")
+            };
+            assert!(status.is_success(), "{stage}: {result}");
+            println!("{stage}: {}", result["usage"]);
+            let output = result["output"].as_array().expect("Responses output");
+            assert!(output.iter().all(|item| item["type"] != "function_call"));
+            assert!(output.iter().any(|item| item["type"] == "message"
+                && item["content"].as_array().is_some_and(|parts| parts
+                    .iter()
+                    .any(|part| part["text"].as_str().is_some_and(|text| !text.is_empty())))));
+            if stage == "compact" {
+                assert!(
+                    result["usage"]["input_tokens_details"]["cached_tokens"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        > 0,
+                    "Implicit cache is probabilistic; inspect reported usage on failure"
+                );
+            }
+        }
+        proxy.stop().await.unwrap();
     }
 
     /// A base URL pasted as a complete endpoint with the full-URL switch left off
@@ -1883,5 +2049,260 @@ mod tests {
             full_url_request.body["commands"]["search_query"][0]["q"],
             "full URL"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn local_compaction_citation_guard_covers_real_proxy_protocol_matrix() {
+        use axum::response::IntoResponse;
+        let _home = crate::test_support::TestHome::new();
+        const TEXT: &str =
+            "摘要<oai-mem-citation>合法引用</oai-mem-citation>正文<oai-mem-citation>完整尾文";
+        let expected = TEXT.replacen("正文<oai-mem-citation>", "正文[oai-mem-citation]", 1);
+        for format in ["openai_chat", "anthropic", "openai_responses"] {
+            let captured = Arc::new(Mutex::new(Vec::<HeaderMap>::new()));
+            let capture = captured.clone();
+            let upstream = move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
+                let capture = capture.clone();
+                async move {
+                    capture.lock().await.push(headers);
+                    let message = json!({"id":"msg_fixture","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":TEXT}]});
+                    let response = json!({"id":"r_fixture","object":"response","status":"completed","model":"m","output":[message],"usage":{"input_tokens":10,"output_tokens":3}});
+                    if !body["stream"].as_bool().unwrap_or(false) {
+                        return axum::Json(match format {
+                            "openai_chat"=>json!({"id":"c_fixture","model":"m","choices":[{"message":{"role":"assistant","content":TEXT},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":3}}),
+                            "anthropic"=>json!({"id":"msg_fixture","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":TEXT}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":3}}),
+                            _=>response,
+                        }).into_response();
+                    }
+                    let events = match format {
+                        "openai_chat" => vec![
+                            json!({"id":"c_fixture","model":"m","choices":[{"delta":{"role":"assistant","content":TEXT},"finish_reason":null}]}),
+                            json!({"id":"c_fixture","model":"m","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":3}}),
+                        ],
+                        "anthropic" => vec![
+                            json!({"type":"message_start","message":{"id":"msg_fixture","type":"message","role":"assistant","model":"m","usage":{"input_tokens":10,"output_tokens":0}}}),
+                            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":TEXT}}),
+                            json!({"type":"content_block_stop","index":0}),
+                            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}),
+                            json!({"type":"message_stop"}),
+                        ],
+                        _ => vec![
+                            json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":TEXT}),
+                            json!({"type":"response.output_text.done","output_index":0,"content_index":0,"text":TEXT}),
+                            json!({"type":"response.content_part.done","output_index":0,"content_index":0,"part":{"type":"output_text","text":TEXT}}),
+                            json!({"type":"response.output_item.done","output_index":0,"item":message}),
+                            json!({"type":"response.completed","response":response}),
+                        ],
+                    };
+                    let mut wire = events
+                        .iter()
+                        .map(|v| format!("data: {v}\n\n"))
+                        .collect::<String>();
+                    if format == "openai_chat" {
+                        wire.push_str("data: [DONE]\n\n");
+                    }
+                    (
+                        [("content-type", "text/event-stream")],
+                        axum::body::Body::from_stream(futures::stream::iter(
+                            wire.as_bytes()
+                                .chunks(13)
+                                .map(|v| Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(v)))
+                                .collect::<Vec<_>>(),
+                        )),
+                    )
+                        .into_response()
+                }
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let upstream_handle = tokio::spawn(async move {
+                axum::serve(listener, Router::new().fallback(upstream))
+                    .await
+                    .unwrap();
+            });
+            let db = Arc::new(Database::memory().unwrap());
+            let provider = Provider::with_id(
+                "p".into(),
+                "p".into(),
+                json!({"base_url":format!("http://{addr}/v1"),"api_format":format,"auth":{"OPENAI_API_KEY":"local-fixture"}}),
+                None,
+            );
+            db.save_provider("codex", &provider).unwrap();
+            db.set_current_provider("codex", "p").unwrap();
+            let proxy = ProxyServer::new(
+                ProxyConfig {
+                    listen_port: 0,
+                    enable_logging: false,
+                    ..Default::default()
+                },
+                db,
+                None,
+            );
+            let info = proxy.start().await.unwrap();
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            for path in ["/v1/responses", "/v1/responses/compact"] {
+                for streaming in [false, true] {
+                    for compact in [false, true] {
+                        let response = client.post(format!("http://127.0.0.1:{}{path}",info.port))
+                        .header("chatgpt-account-id","private-account").header("openai-organization","private-org").header("openai-project","private-project")
+                        .json(&json!({"model":"m","stream":streaming,"input":[{"type":"message","role":"user","content":if compact {"You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary."} else {"ordinary conversation"}}]})).send().await.unwrap();
+                        let status = response.status();
+                        let wire = response.text().await.unwrap();
+                        assert!(status.is_success(), "{format} {path} {streaming}: {wire}");
+                        let expected = if compact { expected.as_str() } else { TEXT };
+                        if streaming {
+                            let values = wire
+                                .lines()
+                                .filter_map(|l| l.strip_prefix("data: "))
+                                .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+                                .collect::<Vec<_>>();
+                            let deltas = values
+                                .iter()
+                                .filter(|v| v["type"] == "response.output_text.delta")
+                                .filter_map(|v| v["delta"].as_str())
+                                .collect::<String>();
+                            assert_eq!(deltas, expected, "{format} {path} compact={compact}");
+                            let terminal = values
+                                .iter()
+                                .find(|v| v["type"] == "response.completed")
+                                .unwrap();
+                            assert_eq!(
+                                terminal["response"]["output"][0]["content"][0]["text"],
+                                expected
+                            );
+                        } else {
+                            assert_eq!(
+                                serde_json::from_str::<Value>(&wire).unwrap()["output"][0]
+                                    ["content"][0]["text"],
+                                expected
+                            );
+                        }
+                    }
+                }
+            }
+            for headers in captured.lock().await.iter() {
+                for key in [
+                    "chatgpt-account-id",
+                    "openai-organization",
+                    "openai-project",
+                ] {
+                    assert!(!headers.contains_key(key), "identity leak: {format} {key}");
+                }
+            }
+            proxy.stop().await.unwrap();
+            upstream_handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn third_party_card_explicit_openai_org_and_project_headers_survive_client_strip() {
+        use axum::response::IntoResponse;
+
+        let captured = Arc::new(tokio::sync::Mutex::new(Vec::<HeaderMap>::new()));
+        let seen = captured.clone();
+        let app = Router::new().route(
+            "/v1/responses",
+            post(move |headers: HeaderMap, _body: axum::body::Bytes| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().await.push(headers);
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        json!({
+                            "id": "resp_hdr",
+                            "object": "response",
+                            "status": "completed",
+                            "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}]
+                        })
+                        .to_string(),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream_handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let db = Arc::new(Database::memory().unwrap());
+        let mut provider = Provider::with_id(
+            "third-party-org".into(),
+            "Third Party Org".into(),
+            json!({
+                "base_url": format!("http://{addr}/v1"),
+                "auth": {"OPENAI_API_KEY": "local-fixture"}
+            }),
+            None,
+        );
+        provider.meta = Some(crate::provider::ProviderMeta {
+            local_proxy_request_overrides: Some(crate::provider::LocalProxyRequestOverrides {
+                headers: std::collections::HashMap::from([
+                    (
+                        "OpenAI-Organization".to_string(),
+                        "org-card-explicit".to_string(),
+                    ),
+                    (
+                        "OpenAI-Project".to_string(),
+                        "proj-card-explicit".to_string(),
+                    ),
+                ]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        db.save_provider("codex", &provider).unwrap();
+        db.set_current_provider("codex", "third-party-org").unwrap();
+
+        let proxy = ProxyServer::new(
+            ProxyConfig {
+                listen_port: 0,
+                enable_logging: false,
+                ..Default::default()
+            },
+            db,
+            None,
+        );
+        let info = proxy.start().await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .post(format!("http://127.0.0.1:{}/v1/responses", info.port))
+            .header("chatgpt-account-id", "client-private-account")
+            .header("openai-organization", "client-private-org")
+            .header("openai-project", "client-private-project")
+            .json(&json!({"model": "m", "stream": false, "input": "hello"}))
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+
+        let headers_list = captured.lock().await;
+        assert_eq!(headers_list.len(), 1);
+        let upstream_headers = &headers_list[0];
+        assert!(
+            !upstream_headers.contains_key("chatgpt-account-id"),
+            "客户端 chatgpt-account-id 必须被剥离"
+        );
+        assert_eq!(
+            upstream_headers
+                .get("openai-organization")
+                .and_then(|v| v.to_str().ok()),
+            Some("org-card-explicit"),
+            "卡片显式配置的 OpenAI-Organization 必须保留且覆盖客户端原值"
+        );
+        assert_eq!(
+            upstream_headers
+                .get("openai-project")
+                .and_then(|v| v.to_str().ok()),
+            Some("proj-card-explicit"),
+            "卡片显式配置的 OpenAI-Project 必须保留且覆盖客户端原值"
+        );
+
+        proxy.stop().await.unwrap();
+        upstream_handle.abort();
     }
 }

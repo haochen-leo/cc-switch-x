@@ -184,6 +184,28 @@ pub fn get() -> Client {
         })
 }
 
+/// 转发链路的超时由 RequestForwarder 控制，不能继承通用客户端的 600 秒总时限。
+/// 单独维护同配置连接池，避免影响下载、探测等通用客户端的既有约束。
+pub(crate) fn get_for_forwarding() -> Result<Client, String> {
+    static FORWARD_CLIENT: OnceCell<RwLock<(Option<String>, Client)>> = OnceCell::new();
+    let proxy_url = get_current_proxy_url();
+    if let Some(lock) = FORWARD_CLIENT.get() {
+        let mut state = lock
+            .write()
+            .map_err(|e| format!("Forward client lock: {e}"))?;
+        if state.0 != proxy_url {
+            *state = (
+                proxy_url.clone(),
+                build_client_with_timeout(proxy_url.as_deref(), false)?,
+            );
+        }
+        return Ok(state.1.clone());
+    }
+    let client = build_client_with_timeout(proxy_url.as_deref(), false)?;
+    let _ = FORWARD_CLIENT.set(RwLock::new((proxy_url, client.clone())));
+    Ok(client)
+}
+
 /// 获取当前代理 URL
 ///
 /// 返回当前配置的代理 URL，None 表示直连。
@@ -202,10 +224,15 @@ pub fn is_proxy_enabled() -> bool {
 
 /// 构建 HTTP 客户端
 fn build_client(proxy_url: Option<&str>) -> Result<Client, String> {
+    build_client_with_timeout(proxy_url, true)
+}
+
+fn build_client_with_timeout(proxy_url: Option<&str>, bounded: bool) -> Result<Client, String> {
     let mut builder = Client::builder()
-        .timeout(Duration::from_secs(600))
         .connect_timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(10)
+        // Hub/上游常在 30–60 秒回收空闲连接，提前淘汰以减少复用已关闭连接。
+        .pool_idle_timeout(Duration::from_secs(20))
         .tcp_keepalive(Duration::from_secs(60))
         // 禁用 reqwest 自动解压：防止 reqwest 覆盖客户端原始 accept-encoding header。
         // 响应解压由 response_processor 根据 content-encoding 手动处理。
@@ -213,6 +240,10 @@ fn build_client(proxy_url: Option<&str>) -> Result<Client, String> {
         .no_brotli()
         .no_deflate()
         .no_zstd();
+
+    if bounded {
+        builder = builder.timeout(Duration::from_secs(600));
+    }
 
     // 有代理地址则使用代理，否则强制直连
     if let Some(url) = proxy_url {
@@ -229,8 +260,10 @@ fn build_client(proxy_url: Option<&str>) -> Result<Client, String> {
             ));
         }
 
+        // 本机 Hub 必须由当前进程直连，否则全局出站代理可能把回环请求转发到其它机器。
         let proxy = reqwest::Proxy::all(url)
-            .map_err(|e| format!("Invalid proxy URL '{}': {}", mask_url(url), e))?;
+            .map_err(|e| format!("Invalid proxy URL '{}': {}", mask_url(url), e))?
+            .no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
         builder = builder.proxy(proxy);
         log::debug!("[GlobalProxy] Proxy configured: {}", mask_url(url));
     } else {
@@ -318,6 +351,30 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    #[tokio::test]
+    async fn loopback_connects_directly_while_external_requests_use_proxy() {
+        use tokio::net::TcpListener;
+        // 只检查真实 TCP 连接落在哪个监听端口，不依赖外网或模拟 HTTP 响应。
+        let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            build_client(Some(&format!("http://{}", proxy.local_addr().unwrap()))).unwrap();
+        for (url, direct) in [
+            (
+                format!("http://{}/v1/responses", local.local_addr().unwrap()),
+                true,
+            ),
+            ("https://example.invalid/v1/responses".to_string(), false),
+        ] {
+            tokio::select! {
+                result = local.accept() => { result.unwrap(); assert!(direct); }
+                result = proxy.accept() => { result.unwrap(); assert!(!direct); }
+                result = client.post(url).send() => panic!("unexpected request result: {result:?}"),
+                _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("no TCP connection"),
+            }
+        }
+    }
+
     #[test]
     fn test_build_client_with_socks5_proxy() {
         let result = build_client(Some("socks5://127.0.0.1:1080"));
@@ -330,5 +387,61 @@ mod tests {
         // 使用明确无效的 scheme 来触发错误
         let result = build_client(Some("invalid-scheme://127.0.0.1:7890"));
         assert!(result.is_err(), "Should reject invalid proxy scheme");
+    }
+
+    #[tokio::test]
+    async fn idle_connection_pool_reopens_before_upstream_thirty_second_cutoff() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                count.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(|_| async {
+                        Ok::<_, std::convert::Infallible>(http::Response::new(
+                            http_body_util::Full::new(bytes::Bytes::from_static(b"ok")),
+                        ))
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+        });
+        let client = build_client(None).unwrap();
+        assert_eq!(
+            client
+                .get(format!("http://{addr}/"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "ok"
+        );
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(21)).await;
+        tokio::time::resume();
+        assert_eq!(
+            client
+                .get(format!("http://{addr}/"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "ok"
+        );
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        server.abort();
     }
 }

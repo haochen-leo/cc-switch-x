@@ -29,6 +29,10 @@
     {
       "effort": "max",
       "description": "Maximum reasoning depth for the hardest problems"
+    },
+    {
+      "effort": "ultra",
+      "description": "Maximum reasoning with automatic task delegation"
     }
   ],
   "effective_context_window_percent": 95,

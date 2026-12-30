@@ -181,7 +181,17 @@ impl IntoResponse for ProxyError {
             }
         };
 
-        (status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if let ProxyError::UpstreamError {
+            retry_after_ms: Some(ms),
+            ..
+        } = &self
+        {
+            if let Ok(value) = ms.div_ceil(1000).to_string().parse() {
+                response.headers_mut().insert("retry-after", value);
+            }
+        }
+        response
     }
 }
 
