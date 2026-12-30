@@ -16,6 +16,7 @@ GEMINI.md
 /.cc-switch
 /.idea
 /.vscode
+docs/local/
 vitest-report.json
 nul
 
