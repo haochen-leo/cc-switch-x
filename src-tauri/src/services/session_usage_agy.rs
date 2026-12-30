@@ -1519,6 +1519,225 @@ mod tests {
 }
 
 #[cfg(test)]
+mod orca_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// 测试按平台默认布局创建 Orca 用户目录，由 CC_SWITCH_TEST_HOME 与真实数据隔离。
+    fn orca_user_data(home: &Path) -> PathBuf {
+        home.join(match std::env::consts::OS {
+            "macos" => "Library/Application Support/orca",
+            "windows" => "AppData/Roaming/orca",
+            _ => ".config/orca",
+        })
+    }
+
+    /// 只在临时主目录中构造原生文件，并通过正式同步入口验证迁移后的去重与增量导入。
+    #[test]
+    #[serial_test::serial]
+    fn sync_agy_usage_counts_a_conversation_moved_into_an_orca_slot_once() {
+        let home = crate::test_support::TestHome::new();
+        let cli = home.path().join(".gemini/antigravity-cli");
+        let slot =
+            orca_user_data(home.path()).join("agy-sessions/0123456789abcdef0123456789abcdef");
+        let write = |app: &Path, steps: u64| {
+            let logs = app.join("brain/moved/.system_generated/logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            let rows: String = (1..=steps)
+                .map(|step| {
+                    let row = json!({
+                        "step_index": step, "type": "PLANNER_RESPONSE", "status": "DONE",
+                        "created_at": "2026-12-07T10:00:00Z", "model": "gemini-4-neon",
+                        "input_tokens": 100, "output_tokens": 10
+                    });
+                    format!("{row}\n")
+                })
+                .collect();
+            std::fs::write(logs.join("transcript_full.jsonl"), rows).unwrap();
+            // 第 9 步只存在于同目录的会话数据库，迁移后它也必须复用原去重键。
+            let conversations = app.join("conversations");
+            std::fs::create_dir_all(&conversations).unwrap();
+            let path = conversations.join("moved.db");
+            if !path.exists() {
+                let native = native_models::write_test_database(&path, &[(9, 0, "gemini-4-neon")]);
+                native_models::set_test_step_usage(&native, 9, 0, 3, "");
+            }
+        };
+        let db = Database::memory().unwrap();
+        let sync = || {
+            let result = sync_agy_usage(&db).unwrap();
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert_eq!(result.deferred_files, 0);
+            assert_eq!(result.files_scanned, 1);
+            result.imported
+        };
+        write(&cli, 2);
+        assert_eq!(sync(), 3);
+        // 原副本仍保留时，槽位副本先去重，再继续导入新增步骤。
+        write(&slot, 2);
+        assert_eq!(sync(), 0);
+        write(&slot, 3);
+        assert_eq!(sync(), 1);
+        std::fs::remove_dir_all(&cli).unwrap();
+        assert_eq!(sync(), 0);
+        let totals: (i64, i64, i64) = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*),SUM(input_tokens),SUM(output_tokens) FROM proxy_request_logs",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(totals, (4, 360, 37));
+    }
+
+    /// brain 不存在时仍扫描会话数据库，同时覆盖跨盘槽位、Orca 账号和原有私有账号。
+    #[test]
+    #[serial_test::serial]
+    fn sync_agy_usage_discovers_orca_database_only_and_profile_sources() {
+        let home = crate::test_support::TestHome::new();
+        let orca = orca_user_data(home.path());
+        let cli = home.path().join(".gemini/antigravity-cli");
+        let sources = [
+            (
+                orca.join("agy-sessions/0123456789abcdef0123456789abcdef"),
+                "slot-db",
+            ),
+            (
+                home.path()
+                    .join(".gemini/sessions/fedcba9876543210fedcba9876543210"),
+                "other-drive-db",
+            ),
+            (
+                orca.join("antigravity-profiles/account/antigravity-cli"),
+                "orca-profile",
+            ),
+            (
+                orca.join("antigravity-profiles/database-account/antigravity-cli"),
+                "orca-profile-db",
+            ),
+            (
+                crate::config::get_app_config_dir().join("agy/provider/antigravity-cli"),
+                "ccs-profile",
+            ),
+            (cli.clone(), "native-cli"),
+        ];
+        for (app, session) in &sources {
+            let conversations = app.join("conversations");
+            std::fs::create_dir_all(&conversations).unwrap();
+            let native = native_models::write_test_database(
+                &conversations.join(format!("{session}.db")),
+                &[(1, 0, "gemini-4-neon")],
+            );
+            native_models::set_test_step_usage(&native, 1, 0, 3, "");
+            assert!(!app.join("brain").exists());
+        }
+        // 纯 DB 的旧副本也不能盖过槽位；同一个会话只扫描一次。
+        let stale = native_models::write_test_database(
+            &cli.join("conversations/slot-db.db"),
+            &[(1, 0, "gemini-4-argon")],
+        );
+        native_models::set_test_step_usage(&stale, 1, 0, 3, "");
+        drop(stale);
+        // 账号目录使用原生 CLI 布局，存在 transcript 时优先与自己的数据库配对。
+        let profile = &sources[2].0;
+        let logs = profile.join("brain/orca-profile/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let row = json!({
+            "step_index":1,"type":"PLANNER_RESPONSE","status":"DONE",
+            "input_tokens":21,"output_tokens":3
+        });
+        std::fs::write(logs.join("transcript_full.jsonl"), format!("{row}\n")).unwrap();
+        let db = Database::memory().unwrap();
+        let result = sync_agy_usage(&db).unwrap();
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.deferred_files, 0);
+        assert_eq!((result.files_scanned, result.imported), (6, 6));
+        let conn = db.conn.lock().unwrap();
+        for (_, session) in &sources {
+            let got: (String, i64) = conn
+                .query_row(
+                    "SELECT model,input_tokens FROM proxy_request_logs WHERE request_id=?1",
+                    [format!("agy:{session}:1")],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                got,
+                (
+                    "gemini-4-neon".into(),
+                    if *session == "orca-profile" { 21 } else { 60 }
+                )
+            );
+        }
+        drop(conn);
+        assert_eq!(sync_agy_usage(&db).unwrap().imported, 0);
+    }
+
+    /// 槽位 transcript 只能读取同槽位数据库，不能混用旧 CLI 副本的模型或缺失步骤。
+    #[test]
+    #[serial_test::serial]
+    fn sync_agy_usage_pairs_orca_transcripts_with_their_own_database() {
+        let home = crate::test_support::TestHome::new();
+        let slot =
+            orca_user_data(home.path()).join("agy-sessions/0123456789abcdef0123456789abcdef");
+        let cli = home.path().join(".gemini/antigravity-cli");
+        for (app, model, missing) in [(&slot, "gemini-4-neon", 9), (&cli, "gemini-4-argon", 8)] {
+            let logs = app.join("brain/paired/.system_generated/logs");
+            let conversations = app.join("conversations");
+            std::fs::create_dir_all(&logs).unwrap();
+            std::fs::create_dir_all(&conversations).unwrap();
+            let row = json!({
+                "step_index":1,"type":"PLANNER_RESPONSE","status":"DONE",
+                "input_tokens":21,"output_tokens":3
+            });
+            std::fs::write(logs.join("transcript_full.jsonl"), format!("{row}\n")).unwrap();
+            let native = native_models::write_test_database(
+                &conversations.join("paired.db"),
+                &[(1, 0, model), (missing, 1, model)],
+            );
+            native_models::set_test_step_usage(&native, missing, 1, 3, "");
+        }
+        let db = Database::memory().unwrap();
+        let result = sync_agy_usage(&db).unwrap();
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!((result.files_scanned, result.imported), (1, 2));
+        let rows: Vec<(String, String)> = db
+            .conn
+            .lock()
+            .unwrap()
+            .prepare("SELECT request_id,model FROM proxy_request_logs ORDER BY request_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("agy:paired:1".into(), "gemini-4-neon".into()),
+                ("agy:paired:9".into(), "gemini-4-neon".into()),
+            ]
+        );
+        // 配套 DB 缺失也不能跨来源补齐：新内存库中只应导入 transcript 这一条。
+        std::fs::remove_file(slot.join("conversations/paired.db")).unwrap();
+        let without_companion = Database::memory().unwrap();
+        let result = sync_agy_usage(&without_companion).unwrap();
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!((result.files_scanned, result.imported), (1, 1));
+        let model: String = without_companion
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT model FROM proxy_request_logs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(model, "unknown");
+    }
+}
+
+#[cfg(test)]
 mod native_validation {
     use super::*;
 
