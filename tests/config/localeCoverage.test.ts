@@ -53,6 +53,24 @@ const locales = [
 ] as const;
 
 describe("locale coverage", () => {
+  it.each(locales)(
+    "covers Codex forwarding explanations and interpolation variables in %s",
+    (_name, tree) => {
+      const translations = flattenStrings(tree as TranslationTree);
+      const keys = [...reference].filter(([key]) =>
+        key.startsWith("codexConfig.reasoningForwarding."),
+      );
+      expect(keys.length).toBeGreaterThan(0);
+      for (const [key, expected] of keys) {
+        const actual = translations.get(key);
+        expect(actual, key).toBeTruthy();
+        expect(interpolationVariables(actual ?? ""), key).toEqual(
+          interpolationVariables(expected),
+        );
+      }
+    },
+  );
+
   it.each(locales)("covers every Pi translation key in %s", (_name, tree) => {
     const translations = flattenStrings(tree as TranslationTree);
     const missing = [...piReference.keys()].filter(

@@ -1577,6 +1577,36 @@
     "pricingModelSourceHint": "Choose whether to match pricing by request model or response model"
   },
   "codexConfig": {
+    "reasoningForwarding": {
+      "title": "Current reasoning effort forwarding",
+      "responses": "Responses: reasoning.effort passes through unchanged by default.",
+      "chatExplicit": "Chat: explicit card settings in meta.codexChatReasoning take precedence over platform/model inference.",
+      "chatFields": "Thinking toggle field: {{thinkingParam}} · Effort field when enabled: {{effortParam}} · effortValueMode: {{mode}} (applies only when forwarding effort; none means the field is omitted).",
+      "chatInferred": "Chat: no explicit meta.codexChatReasoning. The backend infers settings from the provider name, URL and request model, with platform rules taking precedence over model rules.",
+      "chatBailian": "Bailian defaults: enable_thinking + reasoning_effort, effortValueMode=passthrough. Effort passes through before outbound top-tier normalization.",
+      "chatSaveNotice": "These are the card’s current forwarding rules. The editor has filled in different reasoning settings; saving will replace the current configuration or inference with the form values.",
+      "chatDefaults": "Common platform / model defaults",
+      "defaults": {
+        "openrouter": "OpenRouter: no thinking toggle; reasoning.effort maps max / ultra → xhigh and passes other valid levels through.",
+        "zen": "OpenCode Zen (opencode.ai): no thinking toggle; reasoning_effort uses the nearest declared reasoningLevels value at or above the request, capped at the highest level. Without model levels, effort is omitted.",
+        "deepseek": "DeepSeek: thinking.type + reasoning_effort; xhigh / max / ultra → max, other enabled levels → high.",
+        "stepfun": "StepFun: no thinking toggle. 2603 uses reasoning_effort with minimal / low → low and other enabled levels → high. step-3.7-flash passes levels through; other StepFun models omit effort.",
+        "other": "SiliconFlow / ModelScope use enable_thinking without effort. Other models use model inference; if no rule matches, only backend-supported OpenAI / Grok reasoning models pass effort through as reasoning_effort."
+      },
+      "modes": {
+        "passthrough": "passthrough: minimal / low / medium / high / xhigh / max / ultra pass through unchanged.",
+        "low_high": "low_high: minimal / low → low; other enabled levels → high.",
+        "deepseek": "deepseek: xhigh / max / ultra → max; other enabled levels → high.",
+        "openrouter": "openrouter: max / ultra → xhigh; other valid levels pass through.",
+        "zen": "zen: use the nearest request-model reasoningLevels value at or above the request, capped at the highest level. Without model levels, effort is omitted."
+      },
+      "anthropicLevels": "Anthropic: 7 levels collapse to 4: minimal / low → low, medium → medium, high → high, xhigh / max / ultra → max.",
+      "anthropicTransport": "Strict official models usually use thinking.budget_tokens; adaptive models use thinking.type=adaptive + output_config.effort. Lenient gateways send output_config.effort.",
+      "bailian": "The Bailian outbound boundary normalizes xhigh / ultra → max for Responses / Chat / Anthropic; lower levels are unchanged.",
+      "bailianReason": "Why: Qwen4 / Qwen3.8 map max back to their highest level, xhigh. DeepSeek V4.1 downgrades xhigh to high and needs max for the top tier. GLM-5.3 / Kimi-K3 also use max as their highest level.",
+      "scope": "These conversions and Bailian normalization apply only when Codex uses the local proxy. Form changes apply after saving; omitted or explicitly disabled reasoning follows the protocol rules.",
+      "aggregate": "This aggregate card routes each request model to a source provider. Protocol conversion, explicit settings and Bailian detection follow the actual source card. Open that card to view its forwarding rules."
+    },
     "authJson": "auth.json (JSON) *",
     "authJsonPlaceholder": "{\n  \"OPENAI_API_KEY\": \"sk-your-api-key-here\"\n}",
     "authJsonHint": "Codex auth.json configuration content",

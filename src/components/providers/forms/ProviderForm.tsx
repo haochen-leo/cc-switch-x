@@ -260,6 +260,7 @@ export const normalizeCodexCatalogModelsForSave = (
 
     normalized.push({
       model,
+      ...(item.aliases?.length ? { aliases: item.aliases } : {}),
       ...(displayName ? { displayName } : {}),
       ...(contextWindow && contextWindow > 0 ? { contextWindow } : {}),
       // Per-model capability overrides.
@@ -524,6 +525,7 @@ function ProviderFormFull({
     setHasValidCodexOfficialSelection(true);
     setCodexFastMode(initialData?.meta?.codexFastMode ?? false);
     setLocalCodexApiFormat(initialCodexApiFormat);
+    setIsCodexReasoningEdited(false);
     setCodexChatReasoning(
       initialCodexApiFormat === "openai_chat"
         ? ensureCodexChatReasoningDefaults(
@@ -792,6 +794,7 @@ function ProviderFormFull({
           )
         : (initialData?.meta?.codexChatReasoning ?? {}),
     );
+  const [isCodexReasoningEdited, setIsCodexReasoningEdited] = useState(false);
   const [promptCacheRouting, setPromptCacheRouting] =
     useState<PromptCacheRoutingMode>(
       () => initialData?.meta?.promptCacheRouting ?? "auto",
@@ -869,6 +872,7 @@ function ProviderFormFull({
   const handleCodexApiFormatChange = useCallback(
     (format: CodexApiFormat) => {
       setLocalCodexApiFormat(format);
+      setIsCodexReasoningEdited(true);
       if (format === "openai_chat") {
         setCodexChatReasoning((prev) => ensureCodexChatReasoningDefaults(prev));
       }
@@ -2723,6 +2727,8 @@ function ProviderFormFull({
           {appId === "codex" && (
             <CodexFormFields
               providerId={providerId}
+              providerName={form.watch("name")}
+              isAggregateProvider={isCodexAggregateProvider}
               isXaiOauthPreset={
                 presetProviderType === "xai_oauth" ||
                 initialData?.meta?.providerType === "xai_oauth"
@@ -2780,7 +2786,17 @@ function ProviderFormFull({
               maxOutputTokens={localCodexMaxOutputTokens}
               onMaxOutputTokensChange={setLocalCodexMaxOutputTokens}
               codexChatReasoning={codexChatReasoning}
-              onCodexChatReasoningChange={setCodexChatReasoning}
+              // Loading Chat fills editor defaults even without stored meta.
+              // Explain the actual card until the user edits its reasoning.
+              chatReasoningForInfo={
+                isEditMode && selectedPresetId === null && !isCodexReasoningEdited
+                  ? (initialData?.meta?.codexChatReasoning ?? null)
+                  : codexChatReasoning
+              }
+              onCodexChatReasoningChange={(value) => {
+                setIsCodexReasoningEdited(true);
+                setCodexChatReasoning(value);
+              }}
               promptCacheRouting={promptCacheRouting}
               onPromptCacheRoutingChange={setPromptCacheRouting}
               catalogModels={codexCatalogModels}

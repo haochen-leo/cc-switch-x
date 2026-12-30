@@ -835,15 +835,15 @@ fn infer_codex_chat_reasoning_config(
         .to_ascii_lowercase();
     let name = provider.name.to_ascii_lowercase();
 
-    // Bailian serves multiple model families through its own Chat dialect. A
-    // vendor model name must not override the platform's enable_thinking field.
+    // 百炼 Chat 跨模型支持 reasoning_effort，与 enable_thinking 共存；不要套用
+    // 模型原厂的开关或档位映射。顶档别名仍由出站 normalize_bailian_top_effort 归一化。
     if is_bailian_provider(provider) {
         return Some(CodexChatReasoningConfig {
             supports_thinking: Some(true),
-            supports_effort: Some(false),
+            supports_effort: Some(true),
             thinking_param: Some("enable_thinking".to_string()),
-            effort_param: Some("none".to_string()),
-            effort_value_mode: None,
+            effort_param: Some("reasoning_effort".to_string()),
+            effort_value_mode: Some("passthrough".to_string()),
             output_format: Some("reasoning_content".to_string()),
             effort_levels: None,
         });
@@ -919,6 +919,8 @@ fn infer_codex_chat_reasoning_config(
         });
     }
 
+    // 已确认的百炼在上方处理；仅凭模型或非标准地址中的关键词，不能假定托管接口
+    // 也支持百炼 effort，保留通用 Qwen/旧卡片兜底的开关语义。
     if haystack.contains("qwen") || haystack.contains("dashscope") || haystack.contains("bailian") {
         return Some(CodexChatReasoningConfig {
             supports_thinking: Some(true),
@@ -2313,6 +2315,211 @@ wire_api = "chat"
         assert_eq!(config.supports_thinking, Some(true));
         assert_eq!(config.supports_effort, Some(true));
         assert_eq!(config.effort_value_mode.as_deref(), Some("deepseek"));
+    }
+
+    #[test]
+    fn test_bailian_chat_reasoning_infers_platform_effort_support() {
+        for settings in [
+            json!({ "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1" }),
+            json!({ "baseURL": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1" }),
+            json!({ "config": "base_url = \"https://ws-123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1\"\nwire_api = \"chat\"" }),
+        ] {
+            let provider = create_provider(settings);
+            for model in [
+                "qwen4-max",
+                "qwen3.8-max",
+                "deepseek-v4.1-flash",
+                "kimi-k3",
+                "glm-5.3",
+                "MiniMax-M4",
+            ] {
+                let config =
+                    resolve_codex_chat_reasoning_config(&provider, &json!({ "model": model }))
+                        .unwrap();
+
+                assert_eq!(config.supports_thinking, Some(true), "{model}");
+                assert_eq!(config.supports_effort, Some(true), "{model}");
+                assert_eq!(config.thinking_param.as_deref(), Some("enable_thinking"));
+                assert_eq!(config.effort_param.as_deref(), Some("reasoning_effort"));
+                assert_eq!(config.effort_value_mode.as_deref(), Some("passthrough"));
+                assert_eq!(config.output_format.as_deref(), Some("reasoning_content"));
+            }
+        }
+
+        let mut named = create_provider(json!({ "base_url": "https://gateway.example.com/v1" }));
+        named.name = "百炼备用".to_string();
+        let config =
+            resolve_codex_chat_reasoning_config(&named, &json!({ "model": "kimi-k3" })).unwrap();
+        assert_eq!(config.supports_effort, Some(true));
+        assert_eq!(config.thinking_param.as_deref(), Some("enable_thinking"));
+    }
+
+    #[test]
+    fn test_bailian_chat_reasoning_forwards_effort_before_outbound_top_normalization() {
+        use super::super::transform_codex_chat::responses_to_chat_completions_with_reasoning;
+
+        let provider = create_provider(json!({
+            "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "api_format": "openai_chat"
+        }));
+        assert!(should_convert_codex_responses_to_chat(
+            &provider,
+            "/v1/responses"
+        ));
+
+        for model in [
+            "qwen4-max",
+            "qwen3.8-max",
+            "deepseek-v4.1-flash",
+            "kimi-k3",
+            "glm-5.3",
+            "MiniMax-M4",
+        ] {
+            for effort in ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"] {
+                let body = json!({
+                    "model": model,
+                    "input": "hello",
+                    "reasoning": { "effort": effort }
+                });
+                let config = resolve_codex_chat_reasoning_config(&provider, &body).unwrap();
+                let mut chat =
+                    responses_to_chat_completions_with_reasoning(body, Some(&config)).unwrap();
+
+                assert_eq!(chat["enable_thinking"], true, "{model}: {effort}");
+                assert_eq!(chat["reasoning_effort"], effort, "{model}: {effort}");
+                assert!(chat.get("thinking_budget").is_none());
+                assert!(chat.get("thinking").is_none());
+                assert!(chat.get("reasoning").is_none());
+
+                // 转换阶段保留档位；只在百炼出站收尾将顶档别名统一为 max。
+                let is_top_alias = matches!(effort, "xhigh" | "ultra");
+                assert_eq!(normalize_bailian_top_effort(&mut chat), is_top_alias);
+                assert_eq!(
+                    chat["reasoning_effort"],
+                    if is_top_alias { "max" } else { effort },
+                    "{model}: {effort}"
+                );
+                assert_eq!(chat["enable_thinking"], true);
+                assert!(chat.get("thinking_budget").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn test_bailian_chat_reasoning_preserves_disabled_and_unspecified_thinking() {
+        use super::super::transform_codex_chat::responses_to_chat_completions_with_reasoning;
+
+        let provider = create_provider(json!({
+            "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        }));
+        for (reasoning, enabled) in [
+            (Some(json!({ "effort": "none" })), Some(false)),
+            (Some(json!({ "effort": "off" })), Some(false)),
+            (Some(json!({ "effort": "disabled" })), Some(false)),
+            (Some(json!(null)), Some(false)),
+            (Some(json!({})), Some(true)),
+            (None, None),
+        ] {
+            let mut body = json!({ "model": "qwen3.8-max", "input": "hello" });
+            if let Some(reasoning) = reasoning {
+                body["reasoning"] = reasoning;
+            }
+            let config = resolve_codex_chat_reasoning_config(&provider, &body).unwrap();
+            let mut chat =
+                responses_to_chat_completions_with_reasoning(body, Some(&config)).unwrap();
+
+            assert_eq!(
+                chat.get("enable_thinking").and_then(JsonValue::as_bool),
+                enabled
+            );
+            assert!(chat.get("reasoning_effort").is_none());
+            assert!(chat.get("thinking_budget").is_none());
+            assert!(chat.get("thinking").is_none());
+            assert!(!normalize_bailian_top_effort(&mut chat));
+        }
+    }
+
+    #[test]
+    fn test_bailian_chat_reasoning_explicit_meta_still_overrides_inference() {
+        use super::super::transform_codex_chat::responses_to_chat_completions_with_reasoning;
+
+        let mut provider = create_provider(json!({
+            "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        }));
+        // 存量卡片可能显式指定模型方言，或主动禁用 effort；默认推断不能覆盖它们。
+        for explicit in [
+            CodexChatReasoningConfig {
+                supports_thinking: Some(true),
+                supports_effort: Some(true),
+                thinking_param: Some("thinking".to_string()),
+                effort_param: Some("reasoning_effort".to_string()),
+                effort_value_mode: Some("passthrough".to_string()),
+                output_format: Some("auto".to_string()),
+                effort_levels: None,
+            },
+            CodexChatReasoningConfig {
+                supports_thinking: Some(true),
+                supports_effort: Some(false),
+                thinking_param: Some("enable_thinking".to_string()),
+                effort_param: Some("none".to_string()),
+                ..Default::default()
+            },
+        ] {
+            provider.meta = Some(crate::provider::ProviderMeta {
+                codex_chat_reasoning: Some(explicit.clone()),
+                ..Default::default()
+            });
+            let body = json!({
+                "model": "kimi-k3", "input": "hello", "reasoning": { "effort": "medium" }
+            });
+            let config = resolve_codex_chat_reasoning_config(&provider, &body).unwrap();
+            assert_eq!(config, explicit);
+            let chat = responses_to_chat_completions_with_reasoning(body, Some(&config)).unwrap();
+            if explicit.supports_effort == Some(true) {
+                assert_eq!(chat["thinking"]["type"], "enabled");
+                assert_eq!(chat["reasoning_effort"], "medium");
+                assert!(chat.get("enable_thinking").is_none());
+            } else {
+                assert_eq!(chat["enable_thinking"], true);
+                assert!(chat.get("reasoning_effort").is_none());
+            }
+            assert!(chat.get("thinking_budget").is_none());
+        }
+    }
+
+    #[test]
+    fn test_resolve_codex_chat_reasoning_non_bailian_qwen_keeps_platform_defaults() {
+        use super::super::transform_codex_chat::responses_to_chat_completions_with_reasoning;
+
+        for (base_url, supports_effort, effort_param) in [
+            ("https://gateway.example.com/v1", false, "none"),
+            ("https://api.siliconflow.cn/v1", false, "none"),
+            ("https://api-inference.modelscope.cn/v1", false, "none"),
+            ("https://openrouter.ai/api/v1", true, "reasoning.effort"),
+        ] {
+            let provider = create_provider(json!({ "base_url": base_url }));
+            assert!(!is_bailian_provider(&provider));
+            let body = json!({
+                "model": "qwen/qwen3.8-max", "input": "hello", "reasoning": { "effort": "medium" }
+            });
+            let config = resolve_codex_chat_reasoning_config(&provider, &body).unwrap();
+            assert_eq!(config.supports_effort, Some(supports_effort), "{base_url}");
+            assert_eq!(
+                config.effort_param.as_deref(),
+                Some(effort_param),
+                "{base_url}"
+            );
+            let chat = responses_to_chat_completions_with_reasoning(body, Some(&config)).unwrap();
+            assert!(chat.get("reasoning_effort").is_none());
+            if supports_effort {
+                assert_eq!(chat["reasoning"]["effort"], "medium");
+                assert!(chat.get("enable_thinking").is_none());
+            } else {
+                assert_eq!(chat["enable_thinking"], true);
+                assert!(chat.get("reasoning").is_none());
+            }
+            assert!(chat.get("thinking_budget").is_none());
+        }
     }
 
     #[test]

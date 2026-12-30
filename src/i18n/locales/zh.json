@@ -1577,6 +1577,36 @@
     "pricingModelSourceHint": "选择按请求模型还是返回模型进行定价匹配"
   },
   "codexConfig": {
+    "reasoningForwarding": {
+      "title": "当前思考等级转发说明",
+      "responses": "Responses：默认原样透传 reasoning.effort，不改变档位。",
+      "chatExplicit": "Chat：优先采用卡片显式配置 meta.codexChatReasoning，覆盖平台/模型自动推断。",
+      "chatFields": "思考开关字段：{{thinkingParam}} · 启用时 effort 字段：{{effortParam}} · effortValueMode：{{mode}}（仅转发 effort 时生效；none 表示不发送该字段）。",
+      "chatInferred": "Chat：未显式配置 meta.codexChatReasoning，后端按供应商名称、地址与请求模型自动推断，平台规则优先于模型规则。",
+      "chatBailian": "百炼默认：enable_thinking + reasoning_effort，effortValueMode=passthrough，档位原样转发后再做出站顶档归一化。",
+      "chatSaveNotice": "这里展示卡片当前的转发规则。编辑器已填入不同的思考配置，保存时将采用表单值覆盖当前配置或自动推断。",
+      "chatDefaults": "查看常见平台 / 模型默认规则",
+      "defaults": {
+        "openrouter": "OpenRouter：不发思考开关，使用 reasoning.effort，max / ultra → xhigh，其余合法档位透传。",
+        "zen": "OpenCode Zen（opencode.ai）：不发思考开关，使用 reasoning_effort；按模型目录 reasoningLevels 向上匹配最近合法档，超过上限取最高档，未声明则不发 effort。",
+        "deepseek": "DeepSeek：thinking.type + reasoning_effort；xhigh / max / ultra → max，其余启用档位 → high。",
+        "stepfun": "StepFun：不发思考开关；2603 使用 reasoning_effort，minimal / low → low，其余启用档位 → high；step-3.7-flash 原样透传档位，其他 StepFun 模型不发 effort。",
+        "other": "SiliconFlow / ModelScope 使用 enable_thinking，不发 effort。其余按模型推断；未匹配时，仅后端支持的 OpenAI / Grok 推理模型透传到 reasoning_effort。"
+      },
+      "modes": {
+        "passthrough": "passthrough：minimal / low / medium / high / xhigh / max / ultra 原样转发。",
+        "low_high": "low_high：minimal / low → low，其余启用档位 → high。",
+        "deepseek": "deepseek：xhigh / max / ultra → max，其余启用档位 → high。",
+        "openrouter": "openrouter：max / ultra → xhigh，其余合法档位原样转发。",
+        "zen": "zen：按请求模型的 reasoningLevels 向上匹配最近合法档，超过上限取最高档，未声明则不发 effort。"
+      },
+      "anthropicLevels": "Anthropic：7 档折叠为 4 档：minimal / low → low，medium → medium，high → high，xhigh / max / ultra → max。",
+      "anthropicTransport": "严格官方模型通常转 thinking.budget_tokens；支持 adaptive 的模型使用 thinking.type=adaptive + output_config.effort。宽松网关发送 output_config.effort。",
+      "bailian": "百炼出站边界会统一将 xhigh / ultra → max（Responses / Chat / Anthropic，低档位不变）。",
+      "bailianReason": "原因：Qwen4 / Qwen3.8 将 max 映回自身最高档 xhigh；DeepSeek V4.1 的 xhigh 会降为 high，max 才能到最高档；GLM-5.3 / Kimi-K3 的最高档也是 max。",
+      "scope": "以上转换与百炼归一化仅在 Codex 经本地代理转发时生效。表单修改保存后生效；未请求思考或显式关闭时按对应协议处理。",
+      "aggregate": "聚合卡片按请求模型路由到源供应商，协议转换、显式配置与百炼识别均以实际命中的源卡片为准。请打开对应源卡片查看转发说明。"
+    },
     "authJson": "auth.json (JSON) *",
     "authJsonPlaceholder": "{\n  \"OPENAI_API_KEY\": \"sk-your-api-key-here\"\n}",
     "authJsonHint": "Codex auth.json 配置内容",

@@ -1563,6 +1563,36 @@
     "pricingModelSourceHint": "選擇依請求模型還是回傳模型進行定價比對"
   },
   "codexConfig": {
+    "reasoningForwarding": {
+      "title": "目前思考等級轉發說明",
+      "responses": "Responses：預設原樣透傳 reasoning.effort，不改變等級。",
+      "chatExplicit": "Chat：優先採用卡片明確設定的 meta.codexChatReasoning，覆蓋平台／模型自動推斷。",
+      "chatFields": "思考開關欄位：{{thinkingParam}} · 啟用時 effort 欄位：{{effortParam}} · effortValueMode：{{mode}}（僅轉發 effort 時生效；none 表示不傳送該欄位）。",
+      "chatInferred": "Chat：未明確設定 meta.codexChatReasoning，後端依供應商名稱、網址與請求模型自動推斷，平台規則優先於模型規則。",
+      "chatBailian": "百煉預設：enable_thinking + reasoning_effort，effortValueMode=passthrough，等級原樣轉發後再做出站最高等級正規化。",
+      "chatSaveNotice": "此處顯示卡片目前的轉發規則。編輯器已填入不同的思考設定，儲存時將採用表單值覆蓋目前設定或自動推斷。",
+      "chatDefaults": "查看常見平台／模型預設規則",
+      "defaults": {
+        "openrouter": "OpenRouter：不傳送思考開關，使用 reasoning.effort，max / ultra → xhigh，其餘合法等級原樣透傳。",
+        "zen": "OpenCode Zen（opencode.ai）：不傳送思考開關，使用 reasoning_effort；依模型目錄 reasoningLevels 向上選取最近合法等級，超出上限取最高等級，未宣告則不傳送 effort。",
+        "deepseek": "DeepSeek：thinking.type + reasoning_effort；xhigh / max / ultra → max，其餘啟用等級 → high。",
+        "stepfun": "StepFun：不傳送思考開關；2603 使用 reasoning_effort，minimal / low → low，其餘啟用等級 → high；step-3.7-flash 原樣透傳等級，其他 StepFun 模型不傳送 effort。",
+        "other": "SiliconFlow / ModelScope 使用 enable_thinking，不傳送 effort。其餘依模型推斷；未符合規則時，僅後端支援的 OpenAI / Grok 推理模型透傳至 reasoning_effort。"
+      },
+      "modes": {
+        "passthrough": "passthrough：minimal / low / medium / high / xhigh / max / ultra 原樣轉發。",
+        "low_high": "low_high：minimal / low → low，其餘啟用等級 → high。",
+        "deepseek": "deepseek：xhigh / max / ultra → max，其餘啟用等級 → high。",
+        "openrouter": "openrouter：max / ultra → xhigh，其餘合法等級原樣轉發。",
+        "zen": "zen：依請求模型的 reasoningLevels 向上選取最近合法等級，超出上限取最高等級，未宣告則不傳送 effort。"
+      },
+      "anthropicLevels": "Anthropic：7 個等級合併為 4 個：minimal / low → low，medium → medium，high → high，xhigh / max / ultra → max。",
+      "anthropicTransport": "嚴格官方模型通常轉為 thinking.budget_tokens；支援 adaptive 的模型使用 thinking.type=adaptive + output_config.effort。寬鬆閘道傳送 output_config.effort。",
+      "bailian": "百煉出站邊界會統一將 xhigh / ultra → max（Responses / Chat / Anthropic，較低等級不變）。",
+      "bailianReason": "原因：Qwen4 / Qwen3.8 將 max 映回自身最高等級 xhigh；DeepSeek V4.1 的 xhigh 會降為 high，max 才能達到最高等級；GLM-5.3 / Kimi-K3 的最高等級也是 max。",
+      "scope": "以上轉換與百煉正規化僅在 Codex 經本機代理轉發時生效。表單修改儲存後生效；未請求思考或明確關閉時依對應協定處理。",
+      "aggregate": "聚合卡片依請求模型路由至來源供應商，協定轉換、明確設定與百煉識別均以實際命中的來源卡片為準。請開啟對應來源卡片查看轉發說明。"
+    },
     "authJson": "auth.json (JSON) *",
     "authJsonPlaceholder": "{\n    \"OPENAI_API_KEY\": \"sk-your-api-key-here\"\n}",
     "authJsonHint": "Codex auth.json 設定內容",

@@ -42,6 +42,7 @@ import {
 } from "lucide-react";
 import EndpointSpeedTest from "./EndpointSpeedTest";
 import { CodexOAuthSection } from "./CodexOAuthSection";
+import { CodexReasoningInfo } from "./CodexReasoningInfo";
 import {
   ApiKeySection,
   EndpointField,
@@ -80,6 +81,8 @@ interface EndpointCandidate {
 interface CodexFormFieldsProps {
   appId?: AppId;
   providerId?: string;
+  providerName?: string;
+  isAggregateProvider?: boolean;
   // xAI OAuth 托管预设（Grok 订阅）：隐藏 API Key / 端点输入，挂账号选择区块
   isXaiOauthPreset?: boolean;
   isXaiOauthAuthenticated?: boolean;
@@ -137,6 +140,8 @@ interface CodexFormFieldsProps {
   maxOutputTokens: string;
   onMaxOutputTokensChange: (value: string) => void;
   codexChatReasoning?: CodexChatReasoning;
+  // null means no stored override; undefined uses the current form values.
+  chatReasoningForInfo?: CodexChatReasoning | null;
   onCodexChatReasoningChange?: (value: CodexChatReasoning) => void;
   promptCacheRouting: PromptCacheRoutingMode;
   onPromptCacheRoutingChange: (value: PromptCacheRoutingMode) => void;
@@ -213,6 +218,7 @@ function createCatalogRow(seed?: Partial<CodexCatalogModel>): CodexCatalogRow {
     rowId: crypto.randomUUID(),
     syncModelFromDisplayName: !model.trim() && !displayName.trim(),
     model,
+    ...(seed?.aliases?.length ? { aliases: seed.aliases } : {}),
     displayName,
     contextWindow: seed?.contextWindow ?? "",
     // Carry native-profile overrides verbatim (not user-editable in the row UI,
@@ -243,6 +249,8 @@ function catalogRowsMatchModels(
     const incoming = models[i];
     return (
       row.model === (incoming.model ?? "") &&
+      JSON.stringify(row.aliases ?? []) ===
+        JSON.stringify(incoming.aliases ?? []) &&
       (row.displayName ?? "") === (incoming.displayName ?? "") &&
       String(row.contextWindow ?? "") ===
         String(incoming.contextWindow ?? "") &&
@@ -422,6 +430,8 @@ function ReasoningLevelsEditor({
 export function CodexFormFields({
   appId = "codex",
   providerId,
+  providerName = "",
+  isAggregateProvider = false,
   isXaiOauthPreset,
   isXaiOauthAuthenticated,
   selectedXaiAccountId,
@@ -466,7 +476,8 @@ export function CodexFormFields({
   onImpersonateClaudeCodeChange,
   maxOutputTokens,
   onMaxOutputTokensChange,
-  codexChatReasoning = {},
+  codexChatReasoning: chatReasoning,
+  chatReasoningForInfo,
   onCodexChatReasoningChange,
   promptCacheRouting,
   onPromptCacheRoutingChange,
@@ -482,6 +493,7 @@ export function CodexFormFields({
   onLocalProxyBodyOverrideChange,
 }: CodexFormFieldsProps) {
   const { t } = useTranslation();
+  const codexChatReasoning = chatReasoning ?? {};
 
   const [fetchedModels, setFetchedModels] = useState<FetchedModel[]>([]);
   const [isFetchingModels, setIsFetchingModels] = useState(false);
@@ -988,6 +1000,30 @@ export function CodexFormFields({
             </p>
           )}
         </div>
+      )}
+
+      {/* Codex-only rules stay visible even when advanced options are collapsed. */}
+      {!isGrokBuild && (
+        <CodexReasoningInfo
+          apiFormat={
+            isCodexOauthPreset || isXaiOauthPreset
+              ? "openai_responses"
+              : apiFormat
+          }
+          providerName={providerName}
+          baseUrl={codexBaseUrl}
+          chatReasoning={
+            chatReasoningForInfo === undefined
+              ? chatReasoning
+              : chatReasoningForInfo
+          }
+          showChatSaveNotice={
+            chatReasoningForInfo !== undefined &&
+            JSON.stringify(chatReasoningForInfo) !==
+              JSON.stringify(chatReasoning ?? null)
+          }
+          isAggregateProvider={isAggregateProvider}
+        />
       )}
 
       {/* 高级选项 —— 上游格式/模型映射/思考能力/自定义 UA；预设供应商通常无需展开 */}

@@ -1577,6 +1577,36 @@
     "pricingModelSourceHint": "リクエストモデルまたはレスポンスモデルで価格を照合するかを選択"
   },
   "codexConfig": {
+    "reasoningForwarding": {
+      "title": "現在の推論レベル転送ルール",
+      "responses": "Responses：デフォルトでは reasoning.effort を変更せずに転送します。",
+      "chatExplicit": "Chat：カードの meta.codexChatReasoning による明示設定を優先し、プラットフォーム／モデルの自動推定を上書きします。",
+      "chatFields": "思考切替フィールド：{{thinkingParam}} · 有効時の effort フィールド：{{effortParam}} · effortValueMode：{{mode}}（effort 転送時のみ適用。none は送信しないことを示します）。",
+      "chatInferred": "Chat：meta.codexChatReasoning の明示設定がないため、プロバイダー名、URL、リクエストモデルから推定します。プラットフォームのルールをモデルのルールより優先します。",
+      "chatBailian": "Bailian のデフォルト：enable_thinking + reasoning_effort、effortValueMode=passthrough。レベルをそのまま転送した後、送信時に最上位レベルを正規化します。",
+      "chatSaveNotice": "カードの現在の転送ルールを表示しています。エディターには異なる推論設定が入力されています。保存するとフォームの値が現在の設定または自動推定に優先して適用されます。",
+      "chatDefaults": "主なプラットフォーム／モデルのデフォルト",
+      "defaults": {
+        "openrouter": "OpenRouter：思考切替は送信せず、reasoning.effort を使用。max / ultra → xhigh、その他の有効なレベルはそのまま転送します。",
+        "zen": "OpenCode Zen（opencode.ai）：思考切替は送信せず、reasoning_effort を使用。モデルの reasoningLevels から要求以上で最も近いレベルを選び、上限を超える場合は最高レベルに制限します。未定義なら effort は送信しません。",
+        "deepseek": "DeepSeek：thinking.type + reasoning_effort。xhigh / max / ultra → max、その他の有効なレベル → high。",
+        "stepfun": "StepFun：思考切替は送信しません。2603 は reasoning_effort を使い、minimal / low → low、その他の有効なレベル → high。step-3.7-flash はレベルをそのまま転送し、他の StepFun モデルは effort を送信しません。",
+        "other": "SiliconFlow / ModelScope は enable_thinking を使用し、effort は送信しません。その他はモデルから推定します。一致するルールがなければ、バックエンドが対応する OpenAI / Grok 推論モデルのみ reasoning_effort としてそのまま転送します。"
+      },
+      "modes": {
+        "passthrough": "passthrough：minimal / low / medium / high / xhigh / max / ultra をそのまま転送します。",
+        "low_high": "low_high：minimal / low → low、その他の有効なレベル → high。",
+        "deepseek": "deepseek：xhigh / max / ultra → max、その他の有効なレベル → high。",
+        "openrouter": "openrouter：max / ultra → xhigh、その他の有効なレベルはそのまま転送します。",
+        "zen": "zen：リクエストモデルの reasoningLevels から要求以上で最も近いレベルを選び、上限を超えた場合は最高レベルに制限します。未定義なら effort は送信しません。"
+      },
+      "anthropicLevels": "Anthropic：7 段階を 4 段階に集約します。minimal / low → low、medium → medium、high → high、xhigh / max / ultra → max。",
+      "anthropicTransport": "厳格な公式モデルは通常 thinking.budget_tokens を使用します。adaptive 対応モデルは thinking.type=adaptive + output_config.effort、寛容なゲートウェイは output_config.effort を使用します。",
+      "bailian": "Bailian の送信境界では Responses / Chat / Anthropic の xhigh / ultra → max を統一して正規化します。下位レベルは変更しません。",
+      "bailianReason": "理由：Qwen4 / Qwen3.8 は max を独自の最上位 xhigh に戻します。DeepSeek V4.1 は xhigh を high に下げるため、最上位には max が必要です。GLM-5.3 / Kimi-K3 の最上位も max です。",
+      "scope": "これらの変換と Bailian 正規化は Codex がローカルプロキシを経由する場合のみ適用します。フォームの変更は保存後に反映されます。思考の指定がない場合や明示的に無効にした場合は各プロトコルのルールに従います。",
+      "aggregate": "集約カードはリクエストモデルごとに元のプロバイダーへルーティングします。プロトコル変換、明示設定、Bailian 判定は実際に選ばれた元のカードに従います。該当する元のカードで転送ルールを確認してください。"
+    },
     "authJson": "auth.json (JSON) *",
     "authJsonPlaceholder": "{\n  \"OPENAI_API_KEY\": \"sk-your-api-key-here\"\n}",
     "authJsonHint": "Codex の auth.json 設定内容",
