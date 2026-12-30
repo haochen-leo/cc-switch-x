@@ -11,7 +11,10 @@ const testMutateAsyncMock = vi.fn();
 const scanMutateAsyncMock = vi.fn();
 
 vi.mock("@/hooks/useGlobalProxy", () => ({
-  useGlobalProxyUrl: () => ({ data: "http://127.0.0.1:7890", isLoading: false }),
+  useGlobalProxyUrl: () => ({
+    data: "http://127.0.0.1:7890",
+    isLoading: false,
+  }),
   useSetGlobalProxyUrl: () => ({
     mutateAsync: mutateAsyncMock,
     isPending: false,
@@ -40,9 +43,7 @@ describe("GlobalProxySettings", () => {
       "http://127.0.0.1:7890 / socks5://127.0.0.1:1080",
     );
     // URL 对象会在末尾添加斜杠
-    await waitFor(() =>
-      expect(urlInput).toHaveValue("http://127.0.0.1:7890/"),
-    );
+    await waitFor(() => expect(urlInput).toHaveValue("http://127.0.0.1:7890/"));
   });
 
   it("saves proxy URL when save button is clicked", async () => {
@@ -70,14 +71,42 @@ describe("GlobalProxySettings", () => {
     );
 
     // Wait for initial value to load
-    await waitFor(() =>
-      expect(urlInput).toHaveValue("http://127.0.0.1:7890/"),
-    );
+    await waitFor(() => expect(urlInput).toHaveValue("http://127.0.0.1:7890/"));
 
     // Click clear button
     const clearButton = screen.getByTitle("settings.globalProxy.clear");
     fireEvent.click(clearButton);
 
     expect(urlInput).toHaveValue("");
+  });
+
+  it("keeps the scanned socks5h URL when selecting, testing and saving", async () => {
+    const socksUrl = "socks5h://127.0.0.1:7897";
+    scanMutateAsyncMock.mockResolvedValue([
+      { url: "http://127.0.0.1:7897", proxyType: "http", port: 7897 },
+      { url: socksUrl, proxyType: "socks5", port: 7897 },
+    ]);
+    render(<GlobalProxySettings />);
+
+    fireEvent.click(screen.getByTitle("settings.globalProxy.scan"));
+    const candidate = await screen.findByRole("button", { name: socksUrl });
+    expect(
+      screen.getByRole("button", { name: "http://127.0.0.1:7897" }),
+    ).toBeInTheDocument();
+    fireEvent.click(candidate);
+
+    expect(
+      screen.getByPlaceholderText(
+        "http://127.0.0.1:7890 / socks5://127.0.0.1:1080",
+      ),
+    ).toHaveValue(socksUrl);
+    expect(mutateAsyncMock).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTitle("settings.globalProxy.test"));
+    await waitFor(() =>
+      expect(testMutateAsyncMock).toHaveBeenCalledWith(socksUrl),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "common.save" }));
+    await waitFor(() => expect(mutateAsyncMock).toHaveBeenCalledWith(socksUrl));
   });
 });
