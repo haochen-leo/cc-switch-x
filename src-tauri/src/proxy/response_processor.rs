@@ -781,39 +781,8 @@ pub fn create_logged_passthrough_stream(
 
                         // 尝试解析并记录完整的 SSE 事件
                         while let Some(event_text) = take_sse_block(&mut buffer) {
-                            if !event_text.trim().is_empty() {
-                                let event_name = event_text
-                                    .lines()
-                                    .find_map(|line| strip_sse_field(line, "event"));
-                                // 提取 data 部分；只有 usage collector 存在时才解析 JSON。
-                                for line in event_text.lines() {
-                                    if let Some(data) = strip_sse_field(line, "data") {
-                                        if let Some(c) = &collector {
-                                            c.observe_data(event_name, data);
-                                        }
-                                        if data.trim() != "[DONE]" {
-                                            let collected = match &collector {
-                                                Some(c) if c.should_collect(data) => {
-                                                    match serde_json::from_str::<Value>(data) {
-                                                        Ok(json_value) => {
-                                                            c.push(json_value).await;
-                                                            true
-                                                        }
-                                                        Err(_) => false,
-                                                    }
-                                                }
-                                                _ => false,
-                                            };
-                                            log::trace!(
-                                                "[{tag}] <<< SSE data: bytes={}, usage_collected={collected} (content omitted)",
-                                                data.len()
-                                            );
-                                        } else {
-                                            log::debug!("[{tag}] <<< SSE: [DONE]");
-                                        }
-                                    }
-                                }
-                            }
+                            observe_passthrough_sse_block(&event_text, collector.as_ref(), tag).await;
+
                         }
                     }
 
@@ -831,6 +800,12 @@ pub fn create_logged_passthrough_stream(
             }
         }
 
+        if inspect_sse_events {
+            buffer.push_str(&String::from_utf8_lossy(&utf8_remainder));
+            if !buffer.trim().is_empty() {
+                observe_passthrough_sse_block(&buffer, collector.as_ref(), tag).await;
+            }
+        }
         if let Some(c) = collector.take() {
             c.finish().await;
         }
@@ -846,6 +821,37 @@ pub fn create_logged_passthrough_stream(
             );
         }
     }
+}
+
+async fn observe_passthrough_sse_block(
+    block: &str,
+    collector: Option<&SseUsageCollector>,
+    tag: &str,
+) {
+    let event_name = block
+        .lines()
+        .find_map(|line| strip_sse_field(line, "event"));
+    // SSE 的多行 data 属于同一个事件，逐行 JSON 解析会漏掉合法 usage。
+    let data = block
+        .lines()
+        .filter_map(|line| strip_sse_field(line, "data"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if data.is_empty() {
+        return;
+    }
+    if let Some(c) = collector {
+        c.observe_data(event_name, &data);
+        if data.trim() != "[DONE]" && c.should_collect(&data) {
+            if let Ok(value) = serde_json::from_str::<Value>(&data) {
+                c.push(value).await;
+            }
+        }
+    }
+    log::trace!(
+        "[{tag}] <<< SSE data: bytes={} (content omitted)",
+        data.len()
+    );
 }
 
 fn is_safe_diagnostic_header(name: &str) -> bool {
@@ -1472,5 +1478,45 @@ mod tests {
             .query_row("SELECT count(*) FROM proxy_request_logs", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn eof_multiline_sse_usage_is_observed_and_wire_is_unchanged() {
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = recorded.clone();
+        let collector =
+            SseUsageCollector::new(std::time::Instant::now(), None, move |events, _| {
+                *captured.lock().unwrap() = events
+            });
+        let wire = b"event: response.completed\ndata: {\"type\":\"response.completed\",\ndata: \"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}";
+        let input = futures::stream::iter(
+            wire.chunks(11)
+                .map(|b| Ok(Bytes::copy_from_slice(b)))
+                .collect::<Vec<_>>(),
+        );
+        let out = create_logged_passthrough_stream(
+            input,
+            "Test",
+            Some(collector),
+            StreamingTimeoutConfig {
+                first_byte_timeout: 0,
+                idle_timeout: 0,
+            },
+            None,
+            None,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        assert_eq!(
+            out.into_iter()
+                .flat_map(|v| v.unwrap().to_vec())
+                .collect::<Vec<_>>(),
+            wire
+        );
+        assert_eq!(recorded.lock().unwrap().len(), 1);
+        assert_eq!(
+            recorded.lock().unwrap()[0]["response"]["usage"]["input_tokens"],
+            10
+        );
     }
 }

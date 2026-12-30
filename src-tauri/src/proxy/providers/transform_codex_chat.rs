@@ -1150,14 +1150,19 @@ fn zen_effort_rank(effort: &str) -> Option<u8> {
 
 /// MiniMax 严格要求 messages 中只能首条出现 `role=system`，
 /// 否则返回 `invalid params, chat content has invalid message role: system (2013)`。
-/// 把所有 system 消息合并到首位，避免中间 system（如 Codex 的 `developer` 指令）触发该约束；
-/// 该重排对 OpenAI / DeepSeek 等宽松兼容层也是无损的。
+/// 只合并开头的指令；中途指令原地降为 user，避免改变历史时序和已缓存的前缀。
 fn collapse_system_messages_to_head(messages: Vec<Value>) -> Vec<Value> {
     let mut system_chunks: Vec<String> = Vec::new();
     let mut rest: Vec<Value> = Vec::with_capacity(messages.len());
 
-    for msg in messages {
+    let mut at_head = true;
+    for mut msg in messages {
         if msg.get("role").and_then(|v| v.as_str()) == Some("system") {
+            if !at_head {
+                msg["role"] = json!("user");
+                rest.push(msg);
+                continue;
+            }
             if let Some(text) = msg.get("content").and_then(|v| v.as_str()) {
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
@@ -1166,6 +1171,7 @@ fn collapse_system_messages_to_head(messages: Vec<Value>) -> Vec<Value> {
                 continue;
             }
         }
+        at_head = false;
         rest.push(msg);
     }
 
@@ -4854,7 +4860,7 @@ mod tests {
     }
 
     #[test]
-    fn responses_request_to_chat_merges_mid_stream_system_into_head() {
+    fn responses_request_to_chat_preserves_mid_stream_instruction_position() {
         let input = json!({
             "model": "MiniMax-M2.7",
             "instructions": "You are Codex.",
@@ -4886,7 +4892,9 @@ mod tests {
         let head_content = messages[0]["content"].as_str().unwrap();
         assert!(head_content.contains("You are Codex."));
         assert!(head_content.contains("Permissions block"));
-        assert!(head_content.contains("Collaboration Mode: Default"));
+        assert!(!head_content.contains("Collaboration Mode: Default"));
+        assert_eq!(messages[3]["role"], "user");
+        assert_eq!(messages[3]["content"], "Collaboration Mode: Default");
     }
 
     #[test]
@@ -5021,12 +5029,14 @@ mod tests {
         ];
         let out = collapse_system_messages_to_head(input);
 
-        assert_eq!(out.len(), 4);
+        assert_eq!(out.len(), 5);
         assert_eq!(out[0]["role"], "system");
-        assert_eq!(out[0]["content"], "S1\n\nS2");
+        assert_eq!(out[0]["content"], "S1");
         assert_eq!(out[1]["content"], "U1");
         assert_eq!(out[2]["content"], "A1");
-        assert_eq!(out[3]["content"], "U2");
+        assert_eq!(out[3]["role"], "user");
+        assert_eq!(out[3]["content"], "S2");
+        assert_eq!(out[4]["content"], "U2");
     }
 
     #[test]
@@ -7578,5 +7588,29 @@ mod tests {
         let mut reused = json!({"output":[{"type":"message","id":"msg_same"},{"type":"message","id":"msg_same"}]});
         normalize_response_output_item_ids(&mut reused);
         assert_ne!(reused["output"][0]["id"], reused["output"][1]["id"]);
+    }
+
+    #[test]
+    fn command_sessions_change_keeps_chat_prefix_identical() {
+        let convert = |sessions: &str| {
+            responses_to_chat_completions(json!({
+                "instructions":"stable instructions",
+                "input":[{"role":"developer","content":"head policy"},
+                    {"role":"user","content":"question"},{"role":"assistant","content":"answer"},
+                    {"role":"developer","content":sessions}]
+            }))
+            .unwrap()
+        };
+        let first = convert("<command_sessions>running 123</command_sessions>");
+        let next = convert("<command_sessions>none</command_sessions>");
+        assert_eq!(
+            &first["messages"].as_array().unwrap()[..3],
+            &next["messages"].as_array().unwrap()[..3]
+        );
+        assert_eq!(next["messages"][3]["role"], "user");
+        assert_eq!(
+            next["messages"][3]["content"],
+            "<command_sessions>none</command_sessions>"
+        );
     }
 }

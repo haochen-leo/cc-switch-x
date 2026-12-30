@@ -24,7 +24,10 @@ use futures::stream::{Stream, StreamExt};
 use serde_json::{json, Map, Number, Value};
 
 use super::transform_codex_responses_namespace::{restore_sse_event_namespaces, NamespacedName};
-use crate::proxy::sse::{append_utf8_safe, strip_sse_field, take_sse_block};
+use crate::proxy::{
+    error::ProxyError,
+    sse::{append_utf8_safe, strip_sse_field, take_sse_block},
+};
 
 /// Codex plugin-private fields removed recursively at any nesting depth.
 const RECURSIVE_UNSUPPORTED_FIELDS: &[&str] = &["external_web_access"];
@@ -647,40 +650,46 @@ fn normalize_xai_function_tool_parameter_schemas(body: &mut Value) -> bool {
     changed
 }
 
-/// One request-side entry point for the xAI native Responses gate.
+/// xAI 原生 Responses 请求兼容的唯一组合入口。
 ///
-/// `forwarder` stays a thin `if provider_needs_responses_namespace_flatten`
-/// call so `git rebase upstream/main` conflicts here or at that single site,
-/// not across inlined sanitizers. Logging stays here for the same reason.
-// 生产请求路径在 transform_codex_responses.rs 中内联同一组步骤；
-// 该组合入口当前仅由测试调用，用于覆盖模型重映射与清理顺序。
-#[allow(dead_code)]
+/// 调用方先按 provider 策略选择本入口，并传入本次尝试缓存的模型目录。
+/// 本入口先提升 additional_tools、重映射模型和改写 agent_message，再调用
+/// prepare_tools 完成公共 namespace 展平及 apply_patch 桥接，最后做严格清理。
+/// 回调须在展平前记录响应恢复映射；名称冲突等错误原样传播，不继续清理或发送。
+/// prepare/finalize 重复调用保持请求幂等；返回值包含公共工具转换造成的变化。
 pub(crate) fn apply_xai_native_responses_request_compat(
     body: &mut Value,
     provider_id: &str,
     upstream_model: Option<&str>,
-    settings: &Value,
-) {
-    // Remap the model before sanitizing: grok-4.5-specific field stripping
-    // keys off `body.model`, so an unknown subagent SKU must land on its final
-    // name first or those fields survive the strip.
+    allowed_models: &HashSet<String>,
+    prepare_tools: impl FnOnce(&mut Value) -> Result<bool, ProxyError>,
+) -> Result<bool, ProxyError> {
+    // 必须先合并 carrier，再检查 namespace 名称冲突和桥接 custom 工具，
+    // 避免严格工具白名单丢弃尚未转换的 namespace / apply_patch 声明。
+    let mut changed = promote_additional_tools(body);
+    // grok-4.5 的字段清理依赖最终模型名，因此模型重映射必须先于严格清理。
     if let Some(upstream_model) = upstream_model {
-        let allowed = collect_xai_catalog_model_ids(settings);
-        if let Some((from, to)) = rewrite_xai_unknown_request_model(body, upstream_model, &allowed)
+        if let Some((from, to)) =
+            rewrite_xai_unknown_request_model(body, upstream_model, allowed_models)
         {
+            changed = true;
             log::info!(
                 "[Codex] Rewrote xAI-unknown request model {from} -> {to} (provider={provider_id})"
             );
         }
     }
-    if sanitize_xai_responses_request(body) {
-        log::debug!("[Codex] Sanitized xAI-unsupported Responses fields (provider={provider_id})");
-    }
     if rewrite_xai_agent_message_input_items(body) {
+        changed = true;
         log::info!(
             "[Codex] Rewrote xAI-unsupported agent_message input items (provider={provider_id})"
         );
     }
+    changed |= prepare_tools(body)?;
+    if sanitize_xai_responses_request(body) {
+        changed = true;
+        log::debug!("[Codex] Sanitized xAI-unsupported Responses fields (provider={provider_id})");
+    }
+    Ok(changed)
 }
 
 /// Rewrite Codex multi-agent v2 `agent_message` items into ordinary `message`
@@ -1736,7 +1745,15 @@ mod tests {
         let settings = json!({
             "modelCatalog": {"models": [{"slug": "grok-4.6"}, {"slug": "grok-4.5"}]}
         });
-        apply_xai_native_responses_request_compat(&mut body, "grok", Some("grok-4.6"), &settings);
+        let allowed = collect_xai_catalog_model_ids(&settings);
+        assert!(apply_xai_native_responses_request_compat(
+            &mut body,
+            "grok",
+            Some("grok-4.6"),
+            &allowed,
+            |_| Ok(false),
+        )
+        .unwrap());
         assert_eq!(body["model"], "grok-4.6");
         assert_eq!(body["input"][0]["type"], "message");
         assert_eq!(body["input"][0]["role"], "user");
@@ -1756,7 +1773,25 @@ mod tests {
         let settings = json!({
             "modelCatalog": {"models": [{"slug": "grok-4.5"}]}
         });
-        apply_xai_native_responses_request_compat(&mut body, "grok", Some("grok-4.5"), &settings);
+        let allowed = collect_xai_catalog_model_ids(&settings);
+        assert!(apply_xai_native_responses_request_compat(
+            &mut body,
+            "grok",
+            Some("grok-4.5"),
+            &allowed,
+            |_| Ok(false),
+        )
+        .unwrap());
+        let expected = body.clone();
+        assert!(!apply_xai_native_responses_request_compat(
+            &mut body,
+            "grok",
+            Some("grok-4.5"),
+            &allowed,
+            |_| Ok(false),
+        )
+        .unwrap());
+        assert_eq!(body, expected);
         assert_eq!(body["model"], "grok-4.5");
         assert!(body.get("presence_penalty").is_none());
         assert!(body.get("stop").is_none());

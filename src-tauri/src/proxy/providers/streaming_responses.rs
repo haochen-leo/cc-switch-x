@@ -2494,7 +2494,10 @@ fn create_anthropic_sse_stream_from_responses_raw<E: std::error::Error + Send + 
                                 | "response.reasoning_summary_text.delta"
                                 | "response.reasoning_text.delta"
                                 | "response.reasoning.delta"
-                        );
+                                | "response.reasoning_summary_text.done"
+                                | "response.reasoning_text.done"
+                        ) || (event_name == "response.output_item.done"
+                            && data.pointer("/item/type").and_then(Value::as_str) == Some("reasoning"));
                         if delta_requires_message_start {
                             has_substantive_output = true;
                         }
@@ -4303,6 +4306,7 @@ fn create_anthropic_sse_stream_from_responses_raw<E: std::error::Error + Send + 
                                             .cloned()
                                             .unwrap_or_default();
                                         if emitted_text.is_empty() && !full_text.is_empty() {
+                                            if !open_indices.contains(&index) {
                                             let start_event = json!({
                                                 "type": "content_block_start",
                                                 "index": index,
@@ -4312,6 +4316,7 @@ fn create_anthropic_sse_stream_from_responses_raw<E: std::error::Error + Send + 
                                                 serde_json::to_string(&start_event).unwrap_or_default());
                                             yield Ok(Bytes::from(start_sse));
                                             open_indices.insert(index);
+                                            }
                                             let delta_event = json!({
                                                 "type": "content_block_delta",
                                                 "index": index,
@@ -7062,5 +7067,18 @@ mod tests {
             !merged.contains('\u{FFFD}'),
             "output must not contain U+FFFD replacement characters"
         );
+    }
+
+    #[tokio::test]
+    async fn reasoning_done_without_start_and_open_empty_block_have_valid_order() {
+        for prefix in ["", "data: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs\",\"output_index\":0,\"delta\":\"\"}\n\n"] {
+            let wire=format!("{prefix}data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"id\":\"rs\",\"type\":\"reasoning\",\"content\":[{{\"type\":\"reasoning_text\",\"text\":\"visible\"}}],\"encrypted_content\":\"opaque\"}}}}\n\ndata: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\"}}}}\n\n");
+            let input=futures::stream::iter(vec![Ok::<_,std::io::Error>(Bytes::from(wire))]);
+            let output=create_anthropic_sse_stream_from_responses(input).collect::<Vec<_>>().await.into_iter().map(|v|String::from_utf8(v.unwrap().to_vec()).unwrap()).collect::<String>();
+            assert!(output.find("event: message_start").unwrap()<output.find("event: content_block_start").unwrap());
+            assert_eq!(output.matches("event: content_block_start").count(),1,"{output}");
+            assert_eq!(output.matches("event: content_block_stop").count(),1);
+            assert!(output.contains("visible"));
+        }
     }
 }

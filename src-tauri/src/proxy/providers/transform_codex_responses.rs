@@ -142,40 +142,46 @@ pub(crate) fn finalize_request(
     })
 }
 
+/// 为准备阶段和 body override 后的最终阶段执行同一组请求转换。
+///
+/// xAI 的工具提升必须先于公共工具转换，严格清理必须后于公共工具转换；
+/// 两阶段共用同一个入口，避免最终请求与本次尝试的响应恢复映射脱节。
 fn apply_request_transforms(
     body: &mut Value,
     context: &mut TransformContext,
 ) -> Result<(), ProxyError> {
     if context.dialect != ResponsesDialect::OpenAiPrivateContract {
-        crate::proxy::handler_context::prepare_codex_local_compaction_request(body);
+        crate::proxy::handler_context::prepare_codex_local_compaction_request(body, true);
     }
 
-    extend_restore_map(body, context);
-
+    // 公共工具转换仍由主链路统一执行。xAI 入口先提升 carrier，再调用此步骤，
+    // 从而保留合并去重、名称冲突报错和 apply_patch 桥接的既有先后顺序。
+    let mut prepare_tools = |body: &mut Value| {
+        extend_restore_map(body, &mut context.restore_map, &context.policy);
+        let mut changed = false;
+        if context.policy.namespace_flatten {
+            changed |= transform_codex_responses_namespace::flatten_request_namespaces(body)?;
+        }
+        if context.policy.apply_patch_bridge {
+            changed |=
+                transform_codex_apply_patch::bridge_request_apply_patch_custom_to_function(body);
+        }
+        Ok(changed)
+    };
     if context.policy.xai_sanitize {
-        transform_codex_responses_xai_sanitize::promote_additional_tools(body);
-        // Promotion can expose namespace declarations that were nested in the
-        // per-turn carrier. Capture them before flattening.
-        extend_restore_map(body, context);
-        transform_codex_responses_xai_sanitize::rewrite_xai_unknown_request_model(
+        transform_codex_responses_xai_sanitize::apply_xai_native_responses_request_compat(
             body,
-            context.upstream_model.as_deref().unwrap_or_default(),
+            &context.provider_id,
+            context.upstream_model.as_deref(),
             &context.xai_allowed_models,
-        );
-        transform_codex_responses_xai_sanitize::rewrite_xai_agent_message_input_items(body);
-    }
-
-    if context.policy.namespace_flatten {
-        transform_codex_responses_namespace::flatten_request_namespaces(body)?;
-    }
-    if context.policy.apply_patch_bridge {
-        transform_codex_apply_patch::bridge_request_apply_patch_custom_to_function(body);
-    }
-    if context.policy.xai_sanitize {
-        transform_codex_responses_xai_sanitize::sanitize_xai_responses_request(body);
-    } else if context.policy.tool_search_bridge {
-        transform_codex_responses_toolsearch::materialize_tool_search_declaration(body);
-        transform_codex_responses_toolsearch::promote_tool_search_output_tools(body);
+            prepare_tools,
+        )?;
+    } else {
+        prepare_tools(body)?;
+        if context.policy.tool_search_bridge {
+            transform_codex_responses_toolsearch::materialize_tool_search_declaration(body);
+            transform_codex_responses_toolsearch::promote_tool_search_output_tools(body);
+        }
     }
 
     transform_codex_anthropic::sanitize_anthropic_reasoning_envelopes_for_native_responses(body);
@@ -196,24 +202,23 @@ fn apply_request_transforms(
     Ok(())
 }
 
-fn extend_restore_map(body: &Value, context: &mut TransformContext) {
-    // Namespace calls only need restoring when this provider actually flattened
-    // them. Native Responses providers keep their `{name, namespace}` identity.
-    // The tool-search bridge still owns a separate flat-name restore map for
-    // tools it materializes from replayed discovery output.
-    //
-    // This helper is called before and after xAI carrier promotion, so extending
-    // an existing map is intentional and idempotent.
-    if context.policy.namespace_flatten {
-        context
-            .restore_map
-            .extend(transform_codex_responses_namespace::namespace_restore_map(
-                body,
-            ));
+/// 在工具声明被展平或工具搜索结果被提升前累积本次尝试的响应恢复映射。
+///
+/// xAI carrier 已先合并到 tools，此时即可完整记录其中的 namespace；finalize
+/// 保留 prepare 已记录的映射，并补充 override 新引入的工具，重复扩展是幂等的。
+/// 普通原生 Responses 不恢复 namespace，工具搜索桥接单独记录其发现的工具。
+fn extend_restore_map(
+    body: &Value,
+    restore_map: &mut HashMap<String, NamespacedName>,
+    policy: &TransformPolicy,
+) {
+    if policy.namespace_flatten {
+        restore_map.extend(transform_codex_responses_namespace::namespace_restore_map(
+            body,
+        ));
     }
-    if context.policy.tool_search_bridge {
-        context
-            .restore_map
+    if policy.tool_search_bridge {
+        restore_map
             .extend(transform_codex_responses_toolsearch::tool_search_namespace_restore_map(body));
     }
 }
@@ -508,7 +513,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(prepared.body["tools"], json!([{ "type": "web_search" }]));
-        assert_eq!(prepared.body["tool_choice"], "none");
+        assert_eq!(prepared.body["tool_choice"], "auto");
         let expected = prepared.body.clone();
         let finalized = finalize_request(prepared.context, prepared.body).unwrap();
         assert_eq!(finalized.body, expected);
@@ -867,6 +872,160 @@ mod tests {
         .unwrap();
         assert_eq!(prepared.context.dialect, ResponsesDialect::XaiStrict);
         assert_eq!(prepared.body["model"], "grok-4");
+    }
+
+    #[tokio::test]
+    async fn xai_single_entry_preserves_tool_order_overrides_and_response_restoration() {
+        use futures::TryStreamExt;
+
+        let mut p = provider("xai", "https://api.x.ai/v1");
+        p.settings_config["api_format"] = json!("openai_responses");
+        let patch = "*** Begin Patch\n*** End Patch";
+        let prepared = prepare_request(
+            json!({
+                "model": "gpt-5.6-sol",
+                "presence_penalty": 0.5,
+                "prompt_cache_retention": "24h",
+                "tools": [{"type": "namespace", "name": "agents", "tools": [
+                    {"type": "function", "name": "spawn", "description": "original"}
+                ]}],
+                "input": [
+                    {"type": "additional_tools", "tools": [
+                        {"type": "namespace", "name": "agents", "tools": [
+                            {"type": "function", "name": "spawn", "description": "replacement"},
+                            {"type": "function", "name": "wait"}
+                        ]},
+                        {"type": "custom", "name": "apply_patch"}
+                    ]},
+                    {"type": "agent_message", "content": [
+                        {"type": "encrypted_content", "encrypted_content": "task"}
+                    ]},
+                    {"type": "function_call", "namespace": "agents", "name": "wait",
+                     "call_id": "call_wait", "arguments": "{}"},
+                    {"type": "custom_tool_call", "name": "apply_patch",
+                     "call_id": "call_patch", "input": patch},
+                    {"type": "custom_tool_call_output", "call_id": "call_patch", "output": "ok"}
+                ]
+            }),
+            &p,
+            Some("grok-4.5"),
+        )
+        .unwrap();
+
+        assert_eq!(prepared.body["model"], "grok-4.5");
+        assert!(prepared.body.get("presence_penalty").is_none());
+        assert!(prepared.body.get("prompt_cache_retention").is_none());
+        assert_eq!(
+            prepared.body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["agents__spawn", "agents__wait", "apply_patch"]
+        );
+        assert_eq!(prepared.body["tools"][0]["description"], "original");
+        assert_eq!(prepared.body["tools"][2]["type"], "function");
+        assert_eq!(prepared.body["input"].as_array().unwrap().len(), 4);
+        assert_eq!(prepared.body["input"][0]["type"], "message");
+        assert_eq!(prepared.body["input"][0]["content"][0]["text"], "task");
+        assert_eq!(prepared.body["input"][1]["name"], "agents__wait");
+        assert!(prepared.body["input"][1].get("namespace").is_none());
+        assert_eq!(prepared.body["input"][2]["type"], "function_call");
+        assert_eq!(prepared.body["input"][3]["type"], "function_call_output");
+        let arguments: Value =
+            serde_json::from_str(prepared.body["input"][2]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(arguments["input"], patch);
+
+        let expected = prepared.body.clone();
+        let finalized = finalize_request(prepared.context, prepared.body).unwrap();
+        assert_eq!(finalized.body, expected);
+
+        // 模拟现有 body override 入口替换 input/tools，验证 finalize 重走单入口，
+        // 并同时保留旧映射、补齐新 carrier 的映射和 apply_patch 桥接。
+        let mut overridden = finalized.body;
+        overridden["model"] = json!("another-role-model");
+        overridden["stop"] = json!(["\n"]);
+        overridden["tools"] = json!([]);
+        overridden["input"] = json!([
+            {"type": "additional_tools", "tools": [
+                {"type": "namespace", "name": "files", "tools": [
+                    {"type": "function", "name": "read"}
+                ]},
+                {"type": "custom", "name": "apply_patch"}
+            ]},
+            {"type": "agent_message", "content": [{"type": "input_text", "text": "next"}]}
+        ]);
+        let finalized = finalize_request(finalized.context, overridden).unwrap();
+        assert_eq!(finalized.body["model"], "grok-4.5");
+        assert!(finalized.body.get("stop").is_none());
+        assert_eq!(finalized.body["tools"][0]["name"], "files__read");
+        assert_eq!(finalized.body["tools"][1]["type"], "function");
+        assert_eq!(finalized.body["input"].as_array().unwrap().len(), 1);
+        assert_eq!(finalized.body["input"][0]["type"], "message");
+        assert_eq!(finalized.context.restore_map.len(), 3);
+
+        let upstream_response = json!({"output": [
+            {"type": "function_call", "name": "agents__wait", "call_id": "call_wait",
+             "arguments": "{\"timeout_ms\":120000.0}"},
+            {"type": "function_call", "name": "files__read", "call_id": "call_read", "arguments": "{}"},
+            {"type": "function_call", "name": "apply_patch", "call_id": "call_patch",
+             "arguments": json!({"input": patch}).to_string()}
+        ]});
+        let mut response = upstream_response.clone();
+        transform_response(&mut response, &finalized.context);
+        assert_eq!(response["output"][0]["namespace"], "agents");
+        assert_eq!(response["output"][0]["name"], "wait");
+        assert_eq!(
+            response["output"][0]["arguments"],
+            "{\"timeout_ms\":120000}"
+        );
+        assert_eq!(response["output"][1]["namespace"], "files");
+        assert_eq!(response["output"][1]["name"], "read");
+        assert_eq!(response["output"][2]["type"], "custom_tool_call");
+        assert_eq!(response["output"][2]["input"], patch);
+
+        let event = json!({"type": "response.completed", "response": upstream_response});
+        let raw = format!("event: response.completed\ndata: {event}\n\n");
+        let chunks = transform_response_stream(
+            Box::pin(futures::stream::iter(vec![Ok(Bytes::from(raw))])),
+            finalized.context,
+        )
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+        let sse = String::from_utf8(chunks.concat()).unwrap();
+        let event: Value = serde_json::from_str(
+            sse.lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(event["response"]["output"], response["output"]);
+    }
+
+    #[test]
+    fn xai_single_entry_keeps_carrier_flat_name_collisions_as_errors() {
+        let mut p = provider("xai", "https://api.x.ai/v1");
+        p.settings_config["api_format"] = json!("openai_responses");
+        let body = json!({
+            "model": "grok-4.5",
+            "tools": [{"type": "namespace", "name": "agents", "tools": [
+                {"type": "function", "name": "wait"}
+            ]}],
+            "input": [{"type": "additional_tools", "tools": [
+                {"type": "function", "name": "agents__wait"}
+            ]}]
+        });
+        assert!(matches!(
+            prepare_request(body.clone(), &p, Some("grok-4.5")),
+            Err(ProxyError::TransformError(message)) if message.contains("collides with a top-level tool")
+        ));
+        let prepared = prepare_request(json!({"model": "grok-4.5"}), &p, Some("grok-4.5")).unwrap();
+        assert!(matches!(
+            finalize_request(prepared.context, body),
+            Err(ProxyError::TransformError(message)) if message.contains("collides with a top-level tool")
+        ));
     }
 
     #[test]

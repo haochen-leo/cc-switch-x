@@ -784,6 +784,37 @@ fn rotate_payload_log(path: &Path, archives_to_keep: usize) -> std::io::Result<(
     Ok(())
 }
 
+/// 流式正文的单次收尾守卫。EOF 和提前释放都提交已采集字节，不再读取上游尾部。
+/// 字节必须在向下游 yield 前保存；守卫随流独占，Drop 恰好写一次，也不产生后台 drain。
+struct StreamPayloadGuard {
+    context: PayloadCaptureContext,
+    phase: &'static str,
+    status: u16,
+    content_type: Option<String>,
+    body: BytesMut,
+    stream_error: Option<String>,
+}
+
+impl Drop for StreamPayloadGuard {
+    fn drop(&mut self) {
+        self.context.record_bytes(
+            self.phase,
+            Some(self.status),
+            self.content_type.as_deref(),
+            &self.body,
+        );
+        if let Some(error) = &self.stream_error {
+            log::warn!(
+                "[PAYLOAD] request_id={} phase={} stream_error={error}",
+                self.context.request_id,
+                self.phase
+            );
+        }
+    }
+}
+
+/// 包装真实数据流，正常 EOF、传输失败或业务终态提前 Drop 都保留已采集正文。
+/// 关闭采集时直接返回原流；不额外缓存、读包或改变错误与取消语义。
 pub(crate) fn capture_stream(
     stream: impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
     context: PayloadCaptureContext,
@@ -796,29 +827,17 @@ pub(crate) fn capture_stream(
     }
 
     Box::pin(async_stream::stream! {
-        let mut body = BytesMut::new();
-        let mut stream_error = None;
+        let mut capture = StreamPayloadGuard {
+            context, phase, status, content_type, body: BytesMut::new(), stream_error: None,
+        };
         tokio::pin!(stream);
 
         while let Some(item) = stream.next().await {
             match &item {
-                Ok(bytes) => body.extend_from_slice(bytes),
-                Err(error) => stream_error = Some(error.to_string()),
+                Ok(bytes) => capture.body.extend_from_slice(bytes),
+                Err(error) => capture.stream_error = Some(error.to_string()),
             }
             yield item;
-        }
-
-        context.record_bytes(
-            phase,
-            Some(status),
-            content_type.as_deref(),
-            &body,
-        );
-        if let Some(error) = stream_error {
-            log::warn!(
-                "[PAYLOAD] request_id={} phase={phase} stream_error={error}",
-                context.request_id
-            );
         }
     })
 }

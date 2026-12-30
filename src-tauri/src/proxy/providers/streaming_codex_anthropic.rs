@@ -255,6 +255,15 @@ impl AnthropicToResponsesState {
                 );
             }
             "thinking" | "redacted_thinking" => {
+                // 没有载荷的 redacted 块无法生成合法终态，不能先发一个永远无法闭合的 item。
+                if block_type == "redacted_thinking"
+                    && block
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .is_none_or(str::is_empty)
+                {
+                    return events;
+                }
                 let output_index = self.next_output_index();
                 let item_id = format!("rs_{}_{output_index}", self.response_id);
                 events.push(sse::reasoning_item_added(output_index, &item_id));
@@ -327,7 +336,10 @@ impl AnthropicToResponsesState {
                     .unwrap_or("");
                 block.accum.push_str(partial);
                 // The Read tool needs to be sanitized at close time, to avoid emitting pages:"" deltas mid-stream
-                if block.name == "Read" || self.tool_context.is_custom_tool_chat_name(&block.name) {
+                if block.name == "Read"
+                    || self.tool_context.is_custom_tool_chat_name(&block.name)
+                    || self.tool_context.is_tool_search_chat_name(&block.name)
+                {
                     return Vec::new();
                 }
                 vec![sse::function_call_arguments_delta(
@@ -437,7 +449,7 @@ impl AnthropicToResponsesState {
                             &item_id,
                             input,
                         ));
-                    } else {
+                    } else if !self.tool_context.is_tool_search_chat_name(&name) {
                         events.push(sse::function_call_arguments_done(
                             output_index,
                             &item_id,
@@ -454,11 +466,8 @@ impl AnthropicToResponsesState {
                 if source_block.get("type").and_then(Value::as_str) == Some("thinking") {
                     source_block["thinking"] = json!(text);
                 }
-                let Some(item) =
-                    responses_reasoning_item_from_anthropic_block(&item_id, &source_block)
-                else {
-                    return Vec::new();
-                };
+                let item = responses_reasoning_item_from_anthropic_block(&item_id, &source_block)
+                    .unwrap_or_else(|| json!({"id":item_id,"type":"reasoning","summary":[]}));
                 let events = sse::reasoning_close_with_item(
                     output_index,
                     &item_id,
@@ -1437,5 +1446,40 @@ mod tests {
         assert!(std::str::from_utf8(terminal.last().unwrap())
             .unwrap()
             .starts_with("event: response.incomplete\n"));
+    }
+
+    #[test]
+    fn null_signature_and_empty_redacted_blocks_never_leave_open_items() {
+        for block in [
+            json!({"type":"thinking","thinking":"visible","signature":null}),
+            json!({"type":"redacted_thinking","data":""}),
+        ] {
+            let wire = render_message_events(
+                &json!({"id":"msg","type":"message","role":"assistant","model":"m","content":[block],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}),
+            );
+            assert_eq!(
+                wire.matches("event: response.output_item.added").count(),
+                wire.matches("event: response.output_item.done").count()
+            );
+            assert!(wire.contains("event: response.completed"));
+        }
+    }
+
+    #[test]
+    fn tool_search_does_not_emit_function_arguments_events() {
+        let context = super::super::transform_codex_chat::build_codex_tool_context_from_request(
+            &json!({"tools":[{"type":"tool_search"}]}),
+        );
+        let name = context.chat_name_for_response_function("tool_search", None);
+        let mut state = AnthropicToResponsesState::with_tool_context(context);
+        let mut events = state.handle_content_block_start(&json!({"index":0,"content_block":{"type":"tool_use","id":"call_search","name":name,"input":{}}}));
+        events.extend(state.handle_content_block_delta(&json!({"index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"x\"}"}})));
+        events.extend(state.close_block(0));
+        let wire = events
+            .iter()
+            .map(|v| String::from_utf8_lossy(v))
+            .collect::<String>();
+        assert!(wire.contains("tool_search_call"));
+        assert!(!wire.contains("response.function_call_arguments."));
     }
 }

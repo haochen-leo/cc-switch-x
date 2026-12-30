@@ -184,7 +184,7 @@ pub(crate) fn responses_reasoning_item_from_anthropic_block(
                 return None;
             }
             let signature = match block.get("signature") {
-                None => None,
+                None | Some(Value::Null) => None,
                 Some(Value::String(signature)) => Some(signature.as_str()),
                 Some(_) => return None,
             };
@@ -371,9 +371,7 @@ pub(crate) fn responses_request_to_anthropic_prepared(
         result["model"] = json!(model);
     }
 
-    // instructions and historical system/developer messages → Anthropic system.
-    // Anthropic messages only accept user/assistant roles; degrading these items to
-    // user silently changes instruction precedence.
+    // 只提升连续的开头指令；动态 developer 消息须保留原位，不能改写缓存前缀。
     let mut system_parts = Vec::new();
     if let Some(instructions) = body.get("instructions").and_then(|v| v.as_str()) {
         if is_meaningful_text(instructions) {
@@ -390,6 +388,8 @@ pub(crate) fn responses_request_to_anthropic_prepared(
                 Some("system" | "developer")
             ) {
                 system_parts.extend(responses_system_text(item));
+            } else {
+                break;
             }
         }
     }
@@ -659,8 +659,19 @@ fn convert_input_to_messages(
 ) -> Result<Vec<Value>, ProxyError> {
     let mut messages: Vec<Value> = Vec::new();
 
+    let mut at_head = true;
     for item in items {
         let item_type = item.get("type").and_then(|t| t.as_str());
+        if item_type != Some("additional_tools") {
+            let is_instruction = matches!(
+                item.get("role").and_then(Value::as_str),
+                Some("system" | "developer")
+            );
+            if at_head && is_instruction {
+                continue;
+            }
+            at_head = false;
+        }
         if matches!(
             item_type,
             Some("function_call" | "custom_tool_call" | "tool_search_call")
@@ -804,9 +815,6 @@ fn convert_input_to_messages(
             // message item or an item carrying a role
             _ => {
                 let role = item.get("role").and_then(|r| r.as_str()).unwrap_or("user");
-                if matches!(role, "system" | "developer") {
-                    continue;
-                }
                 let anth_role = if role == "assistant" {
                     "assistant"
                 } else {
@@ -3915,5 +3923,40 @@ data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":
         assert_eq!(out["content"][0]["signature"], "ab");
         assert_eq!(out["content"][1]["input"], json!({"cmd":"ls"}));
         assert_eq!(out["stop_reason"], "max_tokens");
+    }
+
+    #[test]
+    fn command_sessions_change_keeps_anthropic_prefix_identical() {
+        let convert = |sessions: &str| {
+            responses_request_to_anthropic(json!({
+            "instructions":"stable instructions",
+            "input":[{"role":"developer","content":"head policy"},
+                {"role":"user","content":"question"},{"role":"assistant","content":"answer"},
+                {"role":"developer","content":sessions}]
+        }), 4096).unwrap()
+        };
+        let first = convert("<command_sessions>running 123</command_sessions>");
+        let next = convert("<command_sessions>none</command_sessions>");
+        assert_eq!(first["system"], next["system"]);
+        assert_eq!(
+            &first["messages"].as_array().unwrap()[..2],
+            &next["messages"].as_array().unwrap()[..2]
+        );
+        assert_eq!(next["messages"][2]["role"], "user");
+        assert_eq!(
+            next["messages"][2]["content"][0]["text"],
+            "<command_sessions>none</command_sessions>"
+        );
+    }
+
+    #[test]
+    fn null_signature_is_visible_unsigned_reasoning() {
+        let item = responses_reasoning_item_from_anthropic_block(
+            "rs_null",
+            &json!({"type":"thinking","thinking":"keep me","signature":null}),
+        )
+        .unwrap();
+        assert_eq!(item["summary"][0]["text"], "keep me");
+        assert!(item.get("encrypted_content").is_none());
     }
 }

@@ -24,6 +24,9 @@ pub enum SessionIdSource {
     MetadataUserId,
     /// 从 metadata.session_id 提取
     MetadataSessionId,
+    /// Responses 客户端的缓存/线程身份
+    PromptCacheKey,
+    ClientMetadata,
     /// 从 headers 提取
     Header,
     /// 新生成
@@ -166,6 +169,36 @@ fn extract_responses_session(
                 source: SessionIdSource::MetadataSessionId,
                 client_provided: true,
             });
+        }
+    }
+
+    // Codex App 把会话身份放在这些字段，不能用逐轮变化的响应游标代替。
+    if prefix == "codex" {
+        for (value, source) in [
+            (
+                body.get("prompt_cache_key"),
+                SessionIdSource::PromptCacheKey,
+            ),
+            (
+                body.pointer("/client_metadata/session_id"),
+                SessionIdSource::ClientMetadata,
+            ),
+            (
+                body.pointer("/client_metadata/thread_id"),
+                SessionIdSource::ClientMetadata,
+            ),
+        ] {
+            if let Some(id) = value
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                return Some(SessionIdResult {
+                    session_id: format!("{prefix}_{id}"),
+                    source,
+                    client_provided: true,
+                });
+            }
         }
     }
 
@@ -455,5 +488,33 @@ mod tests {
         // 没有 "_session_" 分隔符的情况
         assert_eq!(parse_session_from_user_id("user_john_abc123"), None);
         assert_eq!(parse_session_from_user_id("_session_"), None);
+    }
+
+    #[test]
+    fn codex_app_body_session_identity_and_grok_isolation() {
+        for (body, id) in [
+            (json!({"prompt_cache_key":"thread-cache"}), "thread-cache"),
+            (
+                json!({"prompt_cache_key":null,"client_metadata":{"session_id":"session-body"}}),
+                "session-body",
+            ),
+            (
+                json!({"client_metadata":{"session_id":" ","thread_id":"thread-body"}}),
+                "thread-body",
+            ),
+        ] {
+            let result = extract_session_id(&HeaderMap::new(), &body, "codex");
+            assert_eq!(result.session_id, format!("codex_{id}"));
+            assert!(result.client_provided);
+            assert!(!extract_session_id(&HeaderMap::new(), &body, "grokbuild").client_provided);
+        }
+        assert!(
+            !extract_session_id(
+                &HeaderMap::new(),
+                &json!({"previous_response_id":"resp_not_a_session"}),
+                "codex"
+            )
+            .client_provided
+        );
     }
 }

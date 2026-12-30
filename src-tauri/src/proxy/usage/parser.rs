@@ -10,28 +10,30 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 fn openai_cache_read_tokens(usage: &Value) -> u32 {
-    usage
-        .get("cache_read_input_tokens")
-        .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
-        .or_else(|| usage.pointer("/prompt_tokens_details/cached_tokens"))
-        // DeepSeek Chat 的文档化缓存命中字段，末位兜底：官方端点目前把同值
-        // 镜像进未文档化的 prompt_tokens_details.cached_tokens（上面标准字段
-        // 已命中），仅当上游只发文档字段、不发镜像时本兜底生效（如部分中转），
-        // 并防御未文档化镜像将来消失。prompt_tokens 本身已含命中+未命中
-        // （miss 见 prompt_cache_miss_tokens，仅作参考、无需在此扣减），
-        // 故命中数直接作 cache_read 即可。
-        .or_else(|| usage.get("prompt_cache_hit_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as u32
+    [
+        usage.get("cache_read_input_tokens"),
+        usage.pointer("/input_tokens_details/cached_tokens"),
+        usage.pointer("/prompt_tokens_details/cached_tokens"),
+        usage.get("prompt_cache_hit_tokens"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_u64)
+    .find(|v| *v > 0)
+    .unwrap_or(0) as u32
 }
 
 fn openai_cache_write_tokens(usage: &Value) -> u32 {
-    usage
-        .get("cache_creation_input_tokens")
-        .or_else(|| usage.pointer("/input_tokens_details/cache_write_tokens"))
-        .or_else(|| usage.pointer("/prompt_tokens_details/cache_write_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as u32
+    [
+        usage.get("cache_creation_input_tokens"),
+        usage.pointer("/input_tokens_details/cache_write_tokens"),
+        usage.pointer("/prompt_tokens_details/cache_write_tokens"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_u64)
+    .find(|v| *v > 0)
+    .unwrap_or(0) as u32
 }
 
 /// Session 日志 request_id 前缀，与 `session_usage.rs` 中的格式保持一致
@@ -1065,9 +1067,7 @@ mod tests {
 
     #[test]
     fn openai_cache_read_prefers_standard_field_over_deepseek_specific() {
-        // 两套字段同现时标准字段权威（含显式 0：Some(0) 短路 or_else 链）——
-        // 顺位是有意设计：某中转若硬编码 cached_tokens: 0 又透传
-        // prompt_cache_hit_tokens，仍读 0，与本兜底合入前行为一致。
+        // 中转占位 0 不能遮蔽厂商实际缓存统计。
         let response = json!({
             "model": "deepseek-v4-flash",
             "usage": {
@@ -1078,7 +1078,7 @@ mod tests {
             }
         });
         let usage = TokenUsage::from_openai_response(&response).unwrap();
-        assert_eq!(usage.cache_read_tokens, 0);
+        assert_eq!(usage.cache_read_tokens, 600);
     }
 
     #[test]
@@ -1229,5 +1229,16 @@ mod tests {
         assert_eq!(usage.cache_read_tokens, 0);
         assert_eq!(usage.cache_creation_tokens, 0);
         assert_eq!(usage.model, None);
+    }
+
+    #[test]
+    fn null_and_zero_cache_placeholders_do_not_hide_real_counts() {
+        for placeholder in [Value::Null, json!(0)] {
+            let usage = json!({"cache_read_input_tokens":placeholder,"cache_creation_input_tokens":placeholder,
+                "input_tokens_details":{"cached_tokens":null,"cache_write_tokens":0},
+                "prompt_tokens_details":{"cached_tokens":60,"cache_write_tokens":20}});
+            assert_eq!(openai_cache_read_tokens(&usage), 60);
+            assert_eq!(openai_cache_write_tokens(&usage), 20);
+        }
     }
 }

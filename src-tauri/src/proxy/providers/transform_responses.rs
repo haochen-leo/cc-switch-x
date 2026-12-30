@@ -2234,7 +2234,12 @@ pub(crate) fn build_anthropic_usage_from_responses(usage: Option<&Value>) -> Val
         .pointer("/prompt_tokens_details/cached_tokens")
         .and_then(|v| v.as_u64())
     {
-        if result.get("cache_read_input_tokens").is_none() {
+        if result
+            .get("cache_read_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            == 0
+        {
             result["cache_read_input_tokens"] = json!(cached);
         }
     }
@@ -2244,6 +2249,7 @@ pub(crate) fn build_anthropic_usage_from_responses(usage: Option<&Value>) -> Val
     let nested_cache_write = u
         .pointer("/input_tokens_details/cache_write_tokens")
         .and_then(|v| v.as_u64())
+        .filter(|v| *v > 0)
         .or_else(|| {
             u.pointer("/prompt_tokens_details/cache_write_tokens")
                 .and_then(|v| v.as_u64())
@@ -2254,11 +2260,17 @@ pub(crate) fn build_anthropic_usage_from_responses(usage: Option<&Value>) -> Val
 
     // Step 2: Direct Anthropic-style fields override (authoritative if present)
     // These preserve cache tokens even if input/output_tokens are missing
-    if let Some(v) = u.get("cache_read_input_tokens") {
-        result["cache_read_input_tokens"] = v.clone();
+    if let Some(v) = u.get("cache_read_input_tokens").and_then(Value::as_u64) {
+        // 兼容层常把未统计的直接字段写成 0，不应覆盖已有的嵌套缓存统计。
+        if v > 0 || result.get("cache_read_input_tokens").is_none() {
+            result["cache_read_input_tokens"] = json!(v);
+        }
     }
-    if let Some(v) = u.get("cache_creation_input_tokens") {
-        result["cache_creation_input_tokens"] = v.clone();
+    if let Some(v) = u.get("cache_creation_input_tokens").and_then(Value::as_u64) {
+        // 兼容层常把未统计的直接字段写成 0，不应覆盖已有的嵌套缓存统计。
+        if v > 0 || result.get("cache_creation_input_tokens").is_none() {
+            result["cache_creation_input_tokens"] = json!(v);
+        }
     }
     if let Some(v) = u.get("cache_creation") {
         result["cache_creation"] = v.clone();
@@ -5547,5 +5559,21 @@ mod tests {
         assert_eq!(result["output_tokens"], json!(0));
         assert_eq!(result["cache_read_input_tokens"], json!(60));
         assert_eq!(result["cache_creation_input_tokens"], json!(20));
+    }
+
+    #[test]
+    fn cache_placeholders_preserve_nested_counts_and_token_conservation() {
+        for placeholder in [Value::Null, json!(0)] {
+            let result = responses_to_anthropic(
+                json!({"id":"r","output":[],"usage":{"input_tokens":100,"output_tokens":5,
+                "cache_read_input_tokens":placeholder,"cache_creation_input_tokens":placeholder,
+                "input_tokens_details":{"cached_tokens":0,"cache_write_tokens":null},
+                "prompt_tokens_details":{"cached_tokens":60,"cache_write_tokens":20}}}),
+            )
+            .unwrap();
+            assert_eq!(result["usage"]["cache_read_input_tokens"], 60);
+            assert_eq!(result["usage"]["cache_creation_input_tokens"], 20);
+            assert_eq!(result["usage"]["input_tokens"], 20);
+        }
     }
 }

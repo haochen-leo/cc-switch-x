@@ -77,6 +77,16 @@ fn filter_recursive_with_whitelist(
     removed_keys: &mut Vec<String>,
     whitelist: &HashSet<&str>,
 ) -> Value {
+    // 这些容器是用户负载，不是协议元数据；例如 tool_use.input._id 是合法工具实参。
+    if path
+        .last()
+        .is_some_and(|key| matches!(key.as_str(), "input" | "arguments" | "output" | "metadata"))
+    {
+        // Responses 的顶层 input/output 数组仍是协议项，必须继续过滤项自身的私有字段。
+        if path.len() > 1 || path.last().is_some_and(|key| key == "metadata") || !value.is_array() {
+            return value;
+        }
+    }
     match value {
         Value::Object(map) => {
             let is_schema_name_map = path.last().is_some_and(|key| matches_schema_name_map(key));
@@ -110,7 +120,14 @@ fn filter_recursive_with_whitelist(
         }
         Value::Array(arr) => Value::Array(
             arr.into_iter()
-                .map(|v| filter_recursive_with_whitelist(v, path, removed_keys, whitelist))
+                .map(|v| {
+                    // 数组项是协议对象，不是父字段本身的用户负载。
+                    path.push("[]".to_string());
+                    let filtered =
+                        filter_recursive_with_whitelist(v, path, removed_keys, whitelist);
+                    path.pop();
+                    filtered
+                })
                 .collect(),
         ),
         other => other,
@@ -176,10 +193,10 @@ mod tests {
         assert!(messages[0].get("content").is_some());
         assert!(messages[0].get("_session_token").is_none());
 
-        // metadata 对象中的私有参数被过滤
+        // metadata 是用户负载，合法的下划线字段原样保留
         let metadata = output.get("metadata").unwrap();
         assert!(metadata.get("user_id").is_some());
-        assert!(metadata.get("_tracking_id").is_none());
+        assert_eq!(metadata["_tracking_id"], "track-1");
     }
 
     #[test]
@@ -335,5 +352,23 @@ mod tests {
         let output2 = filter_private_params_with_whitelist(input, &[]);
 
         assert_eq!(output1, output2);
+    }
+
+    #[test]
+    fn tool_payloads_are_opaque_but_protocol_private_fields_are_removed() {
+        let body = json!({"_private":"strip", "input":[{"type":"function_call","_internal":"strip","arguments":{"_id":"keep"}}],
+            "messages":[{"role":"assistant","_internal":"strip","content":[{"type":"tool_use","_internal":"strip","input":{"_id":"keep","nested":{"_value":42}}}]}],
+            "metadata":{"_owner":"keep"},"output":{"_result":"keep"}});
+        let out = filter_private_params(body);
+        assert!(out.get("_private").is_none());
+        assert!(out["input"][0].get("_internal").is_none());
+        assert_eq!(out["input"][0]["arguments"]["_id"], "keep");
+        assert!(out["messages"][0]["content"][0].get("_internal").is_none());
+        assert_eq!(
+            out["messages"][0]["content"][0]["input"]["nested"]["_value"],
+            42
+        );
+        assert_eq!(out["metadata"]["_owner"], "keep");
+        assert_eq!(out["output"]["_result"], "keep");
     }
 }

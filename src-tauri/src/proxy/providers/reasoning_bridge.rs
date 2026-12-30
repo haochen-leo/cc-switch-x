@@ -34,20 +34,20 @@ fn sanitize_reasoning_item(item: &Value) -> Value {
 }
 
 pub(crate) fn reasoning_summary_text(item: &Value) -> String {
-    item.get("summary")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|part| {
-            matches!(
-                part.get("type").and_then(Value::as_str),
-                Some("summary_text" | "reasoning_text")
-            )
-            .then(|| part.get("text").and_then(Value::as_str))
+    let text_from = |key: &str| {
+        item.get(key)
+            .and_then(Value::as_array)
+            .into_iter()
             .flatten()
-        })
-        .collect::<Vec<_>>()
-        .join("")
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<String>()
+    };
+    let summary = text_from("summary");
+    if summary.is_empty() {
+        text_from("content")
+    } else {
+        summary
+    }
 }
 
 pub(crate) fn encode_openai_reasoning_item(item: &Value) -> Option<String> {
@@ -210,5 +210,21 @@ mod tests {
             })),
             Some(expected)
         );
+    }
+
+    #[test]
+    fn visible_reasoning_falls_back_to_content_when_summary_is_empty_or_missing() {
+        for summary in [
+            Value::Null,
+            json!([]),
+            json!([{"type":"summary_text","text":""}]),
+        ] {
+            assert_eq!(
+                reasoning_summary_text(
+                    &json!({"type":"reasoning","summary":summary,"content":[{"type":"reasoning_text","text":"visible"}]})
+                ),
+                "visible"
+            );
+        }
     }
 }
