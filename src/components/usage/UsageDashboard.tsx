@@ -266,12 +266,12 @@ export function UsageDashboard({
   }, [providerOptionsData, providerName]);
 
   const modelOptions = useMemo(() => {
-    const names = new Set<string>();
+    const names = new Map<string, string>();
     for (const stat of modelOptionsData ?? []) {
-      names.add(stat.model);
+      names.set(stat.model, stat.displayName || stat.model);
     }
-    if (model) names.add(model);
-    return Array.from(names);
+    if (model && !names.has(model)) names.set(model, model);
+    return Array.from(names, ([id, label]) => ({ id, label }));
   }, [modelOptionsData, model]);
 
   return (
@@ -355,14 +355,14 @@ export function UsageDashboard({
             </SelectTrigger>
             <SelectContent className="max-w-[280px]">
               <SelectItem value="all">{t("usage.allModels")}</SelectItem>
-              {modelOptions.map((name) => (
+              {modelOptions.map(({ id, label }) => (
                 <SelectItem
-                  key={name}
-                  value={encodeOptionValue(name)}
-                  title={name}
+                  key={id}
+                  value={encodeOptionValue(id)}
+                  title={id}
                   className="[&>span]:min-w-0 [&>span]:truncate"
                 >
-                  {name}
+                  {label}
                 </SelectItem>
               ))}
             </SelectContent>

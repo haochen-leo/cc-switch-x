@@ -78,8 +78,8 @@ export function ModelStatsTable({
           ) : (
             stats?.map((stat) => (
               <TableRow key={stat.model}>
-                <TableCell className="font-mono text-sm">
-                  {stat.model}
+                <TableCell className="font-mono text-sm" title={stat.model}>
+                  {stat.displayName || stat.model}
                 </TableCell>
                 <TableCell className="text-right">
                   {stat.requestCount.toLocaleString()}

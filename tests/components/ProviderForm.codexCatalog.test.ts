@@ -113,6 +113,7 @@ describe("ProviderForm Codex catalog helpers", () => {
         model: "glm-5.2",
         displayName: "GLM 5.2",
         reasoningLevels: ["high", "max"],
+        aliases: ["legacy-glm-id"],
       },
       // 手写/旧数据可能是 snake_case，加载侧兼容后保存侧同样要留住
       { model: "deepseek-v4-flash", reasoning_levels: ["low", "high", "max"] },
@@ -128,6 +129,7 @@ describe("ProviderForm Codex catalog helpers", () => {
         model: "glm-5.2",
         displayName: "GLM 5.2",
         reasoningLevels: ["high", "max"],
+        aliases: ["legacy-glm-id"],
       },
       { model: "deepseek-v4-flash", reasoningLevels: ["low", "high", "max"] },
       { model: "glm-5.1" },

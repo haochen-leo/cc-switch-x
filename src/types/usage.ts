@@ -13,7 +13,10 @@ export interface RequestLog {
   providerName?: string;
   appType: string;
   model: string;
+  modelDisplayName?: string;
   requestModel?: string;
+  requestModelDisplayName?: string;
+  pricingModelDisplayName?: string;
   /** 写入时实际用于计价的模型名；路由接管 + request 计价模式下可能与 model 不同 */
   pricingModel?: string;
   costMultiplier: string;
@@ -126,6 +129,7 @@ export interface ProviderStats {
 
 export interface ModelStats {
   model: string;
+  displayName?: string;
   requestCount: number;
   totalTokens: number;
   cacheTokens: number;

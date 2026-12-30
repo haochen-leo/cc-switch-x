@@ -220,6 +220,57 @@ describe("RequestLogTable", () => {
     expect(screen.queryByText(/tok\/s/)).not.toBeInTheDocument();
   });
 
+  it("does not render a duplicate model transition when display names match", () => {
+    useRequestLogsMock.mockImplementation(
+      ({ page = 0, pageSize = 20 }: { page?: number; pageSize?: number }) => ({
+        data: {
+          data: [
+            {
+              requestId: "request-model-alias",
+              providerId: "provider-1",
+              providerName: "Provider 1",
+              appType: "codex",
+              model: "mode-63750b27bd9d40f29900ce69396e0669",
+              modelDisplayName: "Kimi-K3.2-Flash",
+              requestModel: "mode-63750b27bd9d40f29900ce69396e0669/Qoder",
+              requestModelDisplayName: "Kimi-K3.2-Flash",
+              costMultiplier: "1",
+              inputTokens: 100,
+              outputTokens: 10,
+              cacheReadTokens: 0,
+              cacheCreationTokens: 0,
+              inputCostUsd: "0",
+              outputCostUsd: "0",
+              cacheReadCostUsd: "0",
+              cacheCreationCostUsd: "0",
+              totalCostUsd: "0",
+              isStreaming: false,
+              latencyMs: 100,
+              statusCode: 200,
+              createdAt: 1_760_000_000,
+              dataSource: "proxy",
+            },
+          ],
+          total: 1,
+          page,
+          pageSize,
+        },
+        isLoading: false,
+      }),
+    );
+
+    render(
+      <RequestLogTable
+        range={{ preset: "today" }}
+        rangeLabel="Today"
+        refreshIntervalMs={0}
+      />,
+    );
+
+    expect(screen.getByText("Kimi-K3.2-Flash")).toBeInTheDocument();
+    expect(screen.queryByText(" → ")).not.toBeInTheDocument();
+  });
+
   it("resets pagination when the dashboard app filter changes", async () => {
     const range: UsageRangeSelection = { preset: "today" };
     const { rerender } = render(

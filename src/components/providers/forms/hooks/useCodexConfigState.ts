@@ -59,6 +59,7 @@ export const mapCodexCatalogModelForForm = (item: any): CodexCatalogModel => {
         : undefined;
   return {
     model: typeof item?.model === "string" ? item.model : "",
+    ...(Array.isArray(item?.aliases) ? { aliases: item.aliases } : {}),
     displayName:
       typeof item?.displayName === "string"
         ? item.displayName

@@ -124,6 +124,16 @@ describe("UsageDashboard", () => {
     expect(screen.getByTestId("select-5000")).toBeInTheDocument();
   });
 
+  it("uses the canonical model id and display name for the filter option", () => {
+    useModelStatsMock.mockReturnValue({
+      data: [{ model: "Kimi-K3.2-Flash", displayName: "Kimi-K3.2-Flash" }],
+    });
+    renderDashboard();
+    const option = screen.getByText("Kimi-K3.2-Flash");
+    expect(option).toHaveAttribute("title", "Kimi-K3.2-Flash");
+    expect(option.getAttribute("value")).toContain("Kimi-K3.2-Flash");
+  });
+
   it("filters usage queries to Pi", async () => {
     renderDashboard();
 

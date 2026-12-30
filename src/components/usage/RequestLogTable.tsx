@@ -215,27 +215,41 @@ export function RequestLogTable({
                           {log.providerName || t("usage.unknownProvider")}
                         </TableCell>
                         <TableCell className="text-center font-mono text-xs max-w-[200px]">
-                          <div
-                            className="truncate"
-                            title={
-                              log.requestModel && log.requestModel !== log.model
-                                ? `${log.requestModel} → ${log.model}`
-                                : log.model
-                            }
-                          >
-                            {log.requestModel &&
-                            log.requestModel !== log.model ? (
-                              <span>
-                                {log.requestModel}
-                                <span className="text-muted-foreground">
-                                  {" → "}
-                                  {log.model}
-                                </span>
-                              </span>
-                            ) : (
-                              log.model
-                            )}
-                          </div>
+                          {(() => {
+                            const modelLabel =
+                              log.modelDisplayName || log.model;
+                            const requestLabel =
+                              log.requestModelDisplayName || log.requestModel;
+                            // 归并后请求模型与最终模型可能只是不同历史写法，
+                            // 展示名相同时不再渲染重复的 `A → A`。
+                            const showRequestModel =
+                              Boolean(log.requestModel) &&
+                              Boolean(requestLabel) &&
+                              requestLabel !== modelLabel;
+                            return (
+                              <div
+                                className="truncate"
+                                title={
+                                  log.requestModel &&
+                                  log.requestModel !== log.model
+                                    ? `${log.requestModel} → ${log.model}`
+                                    : log.model
+                                }
+                              >
+                                {showRequestModel ? (
+                                  <span>
+                                    {requestLabel}
+                                    <span className="text-muted-foreground">
+                                      {" → "}
+                                      {modelLabel}
+                                    </span>
+                                  </span>
+                                ) : (
+                                  modelLabel
+                                )}
+                              </div>
+                            );
+                          })()}
                         </TableCell>
                         <TableCell className="text-center px-1.5">
                           {(() => {

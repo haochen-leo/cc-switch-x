@@ -11,7 +11,7 @@ use crate::services::sql_helpers::{
 use chrono::{Local, NaiveDate, TimeZone, Timelike};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::LazyLock;
 
@@ -96,6 +96,7 @@ pub struct ProviderStats {
 #[serde(rename_all = "camelCase")]
 pub struct ModelStats {
     pub model: String,
+    pub display_name: String,
     pub request_count: u64,
     pub total_tokens: u64,
     pub cache_tokens: u64,
@@ -137,6 +138,9 @@ pub struct RequestLogDetail {
     pub provider_name: Option<String>,
     pub app_type: String,
     pub model: String,
+    pub model_display_name: String,
+    pub request_model_display_name: Option<String>,
+    pub pricing_model_display_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_model: Option<String>,
     pub cost_multiplier: String,
@@ -184,6 +188,9 @@ fn row_to_request_log_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<Reques
         provider_name: row.get(2)?,
         app_type: row.get(3)?,
         model: row.get(4)?,
+        model_display_name: String::new(),
+        request_model_display_name: None,
+        pricing_model_display_name: None,
         request_model: row.get(5)?,
         cost_multiplier: row
             .get::<_, Option<String>>(6)?
@@ -277,27 +284,560 @@ fn providers_join(log_alias: &str, provider_alias: &str) -> String {
     )
 }
 
-/// SQL 标量表达式：行的「有效计价模型」—— pricing_model 非空优先，NULL/'' 回落
-/// model。这是 `get_model_stats` 的分组键，也是 Dashboard 模型筛选的匹配口径：
-/// 筛选值来自模型统计列表，两边必须用同一表达式才能选得中。
-fn effective_model_sql(alias: &str) -> String {
+/// 行的原始「有效模型」——pricing_model 非空优先，NULL/'' 回落 model。
+/// 展示层再经 [`UsageModelNames`] 统一到可读模型名；原始值保留用于计价与审计。
+fn raw_effective_model_sql(alias: &str) -> String {
     format!("COALESCE(NULLIF({alias}.pricing_model, ''), {alias}.model)")
+}
+
+/// 解析代理日志对应的真实请求模型名，供 `auto` 用量去重和筛选共用。
+///
+/// 优先匹配当前 `codex-multi-provider` 中同供应商的精确聚合路由；
+/// 若该聚合路由后续被移除或替换，回退查询 `settings.codex_aggregate_route_history`
+/// 历史映射（与展示层 `UsageModelNames` 保持一致），最后再回退 `request_model`/`model`。
+fn requested_usage_model_sql(alias: &str) -> String {
+    format!(
+        "COALESCE((SELECT NULLIF(json_extract(route.value, '$.model'), '')
+            FROM providers aggregate_provider,
+                 json_each(aggregate_provider.settings_config, '$.codexAggregateRoutes') route
+            WHERE aggregate_provider.id = 'codex-multi-provider'
+              AND aggregate_provider.app_type = {alias}.app_type
+              AND LOWER(route.key) = LOWER({alias}.request_model)
+              AND json_extract(route.value, '$.providerId') = {alias}.provider_id
+            LIMIT 1), (SELECT NULLIF(history_route.value, '')
+            FROM settings history_setting,
+                 json_each(history_setting.value) history_route
+            WHERE history_setting.key = 'codex_aggregate_route_history'
+              AND json_valid(history_setting.value)
+              AND json_type(history_setting.value) = 'object'
+              AND {alias}.app_type = 'codex'
+              AND LOWER(history_route.key) = LOWER({alias}.request_model)
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM providers aggregate_provider,
+                       json_each(aggregate_provider.settings_config, '$.codexAggregateRoutes') route
+                  WHERE aggregate_provider.id = 'codex-multi-provider'
+                    AND aggregate_provider.app_type = {alias}.app_type
+                    AND LOWER(route.key) = LOWER({alias}.request_model)
+              )
+            LIMIT 1), NULLIF({alias}.request_model, ''), {alias}.model)"
+    )
+}
+
+fn usage_model_match_sql(proxy_alias: &str, session_model: &str) -> String {
+    let requested = requested_usage_model_sql(proxy_alias);
+    format!(
+        "(LOWER({proxy_alias}.model) = LOWER({session_model})
+          OR LOWER({proxy_alias}.model) = 'unknown'
+          OR LOWER({session_model}) = 'unknown'
+          OR (LOWER({proxy_alias}.model) = 'auto'
+              AND LOWER({requested}) = LOWER({session_model})))"
+    )
+}
+
+/// 历史会话导入把 `kimi-k3/dashscope-chat` 这类聚合名误截成了 provider 名。
+/// 这些日汇总桶混有多个模型、且明细早已汇总删除，无法无损还原；统一归为
+/// 明确的未区分桶，避免把供应商名当成模型名展示。
+const CODEX_SESSION_UNCLASSIFIED_MODEL: &str = "codex-session-unclassified";
+const CODEX_SESSION_UNCLASSIFIED_LABEL: &str = "历史会话（模型未区分）";
+const CODEX_SESSION_TRUNCATED_MODELS: &[&str] = &[
+    "dashscope-chat",
+    "dashscope",
+    "token-free",
+    "dashscope-anthropic",
+];
+pub(crate) const CODEX_PROVIDER_SLUGS: &[&str] = &[
+    "qoder",
+    "dashscope-chat",
+    "dashscope-anthropic",
+    "dashscope",
+    "token-free",
+    "codex-official",
+    "openai",
+    "azure",
+];
+
+fn is_codex_session_truncated_model(model: &str) -> bool {
+    CODEX_SESSION_TRUNCATED_MODELS
+        .iter()
+        .any(|candidate| model.eq_ignore_ascii_case(candidate))
+}
+
+/// 统一模型名解析：把历史/包装写法归一到同一可读模型，不改写原始日志与计价字段。
+///
+/// - `aliases`：目录模型/别名、历史公开名 → 规范 key
+/// - `canonical_ids`：规范 key → 展示用模型 ID（尽量保留目录大小写）
+/// - `display_names`：规范 key → 展示名（目录优先，定价表兜底）
+/// - `routes`：聚合 slug → 实际路由目标（用于 `auto` 与失败请求 slug 还原）
+#[derive(Default)]
+struct UsageModelNames {
+    aliases: HashMap<String, String>,
+    canonical_ids: HashMap<String, String>,
+    display_names: HashMap<String, String>,
+    routes: HashMap<String, Vec<(String, String)>>,
+    provider_tokens: HashSet<String>,
+}
+
+impl UsageModelNames {
+    fn load(
+        conn: &Connection,
+        app_type: Option<&str>,
+        provider_name: Option<&str>,
+    ) -> Result<Self, AppError> {
+        let mut names = Self::default();
+        for token in CODEX_PROVIDER_SLUGS {
+            names.provider_tokens.insert((*token).to_string());
+        }
+
+        // 定价表：展示名兜底 + 已知模型 ID（用于包装名剥离与大小写归一）。
+        let mut pricing = conn.prepare("SELECT model_id, display_name FROM model_pricing")?;
+        for row in pricing.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })? {
+            let (model_id, display_name) = row?;
+            let model_lower = model_id.to_ascii_lowercase();
+            names
+                .canonical_ids
+                .entry(model_lower.clone())
+                .or_insert(model_id);
+            if !display_name.trim().is_empty() {
+                names
+                    .display_names
+                    .insert(model_lower, display_name.trim().to_string());
+            }
+        }
+
+        // 供应商目录：按选中供应商优先 + id 排序，确保展示名稳定可复现。
+        let preferred_provider = provider_name.map(|name| name.to_ascii_lowercase());
+        let mut providers = {
+            let mut stmt = conn.prepare(
+                "SELECT id, app_type, name, COALESCE(settings_config, '{}')
+                 FROM providers
+                 WHERE (?1 IS NULL OR app_type = ?1)",
+            )?;
+            let rows = stmt.query_map([app_type], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        providers.sort_by_key(|(id, _app_type, name, _settings)| {
+            let not_preferred =
+                preferred_provider.as_deref() != Some(name.trim().to_ascii_lowercase().as_str());
+            (not_preferred, id.clone())
+        });
+
+        let mut display_candidates: Vec<(String, String)> = Vec::new();
+        let mut all_model_ids: HashSet<String> = names.canonical_ids.keys().cloned().collect();
+        for (provider_id, row_app_type, row_provider_name, settings_raw) in providers {
+            names
+                .provider_tokens
+                .insert(provider_id.trim().to_ascii_lowercase());
+            names
+                .provider_tokens
+                .insert(row_provider_name.trim().to_ascii_lowercase());
+            let Ok(config) = serde_json::from_str::<serde_json::Value>(&settings_raw) else {
+                continue;
+            };
+            let is_codex = row_app_type == "codex";
+            let is_aggregate = provider_id == "codex-multi-provider";
+
+            if let Some(models) = config
+                .pointer("/modelCatalog/models")
+                .and_then(|value| value.as_array())
+            {
+                // 聚合目录的模型 ID 带 `xxx / Provider` 与 `/Qoder` 等后缀，
+                // 只作为展示来源会污染干净模型名，因此不参与目录映射。
+                if !is_aggregate {
+                    for entry in models {
+                        let Some(model) = entry
+                            .get("model")
+                            .and_then(|value| value.as_str())
+                            .map(str::trim)
+                            .filter(|model| !model.is_empty())
+                        else {
+                            continue;
+                        };
+                        let model_lower = model.to_ascii_lowercase();
+                        names
+                            .canonical_ids
+                            .entry(model_lower.clone())
+                            .or_insert_with(|| model.to_string());
+                        all_model_ids.insert(model_lower.clone());
+                        if is_codex {
+                            names
+                                .aliases
+                                .entry(model_lower.clone())
+                                .or_insert_with(|| model_lower.clone());
+                            if let Some(aliases) =
+                                entry.get("aliases").and_then(|value| value.as_array())
+                            {
+                                for alias in aliases
+                                    .iter()
+                                    .filter_map(|value| value.as_str())
+                                    .map(str::trim)
+                                    .filter(|alias| !alias.is_empty())
+                                {
+                                    names
+                                        .aliases
+                                        .entry(alias.to_ascii_lowercase())
+                                        .or_insert_with(|| model_lower.clone());
+                                }
+                            }
+                        }
+                        if let Some(display_name) = entry
+                            .get("displayName")
+                            .and_then(|value| value.as_str())
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                        {
+                            display_candidates.push((model_lower, display_name.to_string()));
+                        }
+                    }
+                }
+            }
+
+            if is_codex {
+                if let Some(routes) = config
+                    .get("codexAggregateRoutes")
+                    .and_then(|value| value.as_object())
+                {
+                    for (slug, route) in routes {
+                        let Some(target) = route
+                            .get("model")
+                            .and_then(|value| value.as_str())
+                            .map(str::trim)
+                            .filter(|model| !model.is_empty())
+                        else {
+                            continue;
+                        };
+                        let route_provider_id = route
+                            .get("providerId")
+                            .and_then(|value| value.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_ascii_lowercase();
+                        names
+                            .routes
+                            .entry(slug.trim().to_ascii_lowercase())
+                            .or_default()
+                            .push((route_provider_id, target.to_string()));
+                    }
+                }
+            }
+        }
+
+        // 历史路由（已下架的聚合 slug）只作为补充，当前目录优先。
+        if let Ok(Some(history_raw)) = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'codex_aggregate_route_history'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+        {
+            if let Ok(history) = serde_json::from_str::<HashMap<String, String>>(&history_raw) {
+                for (slug, target) in history {
+                    let key = slug.trim().to_ascii_lowercase();
+                    let entries = names.routes.entry(key).or_default();
+                    if !entries
+                        .iter()
+                        .any(|(_, existing)| existing.eq_ignore_ascii_case(&target))
+                    {
+                        entries.push((String::new(), target));
+                    }
+                }
+            }
+        }
+
+        // 目录展示名：目录优先于定价表，但拒绝与其它模型 ID 撞名的脏展示名
+        //（如 token-free 把 gpt-5.6-sol 展示成 gpt-6.1-sol）。
+        for (model_lower, display_name) in display_candidates {
+            let display_lower = display_name.to_ascii_lowercase();
+            if display_lower != model_lower && all_model_ids.contains(&display_lower) {
+                continue;
+            }
+            names.display_names.insert(model_lower, display_name);
+        }
+        names.display_names.insert(
+            CODEX_SESSION_UNCLASSIFIED_MODEL.to_string(),
+            CODEX_SESSION_UNCLASSIFIED_LABEL.to_string(),
+        );
+        Ok(names)
+    }
+
+    fn route_target(&self, slug_lower: &str, provider_id_lower: &str) -> Option<String> {
+        let entries = self.routes.get(slug_lower)?;
+        if !provider_id_lower.is_empty() {
+            if let Some((_, target)) = entries
+                .iter()
+                .find(|(provider_id, _)| provider_id == provider_id_lower)
+            {
+                return Some(target.clone());
+            }
+        }
+        entries.first().map(|(_, target)| target.clone())
+    }
+
+    fn known_key(&self, lower: &str) -> Option<String> {
+        if let Some(key) = self.aliases.get(lower) {
+            return Some(key.clone());
+        }
+        if self.canonical_ids.contains_key(lower) {
+            return Some(lower.to_string());
+        }
+        None
+    }
+
+    fn strip_provider_wrapper(&self, value: &str) -> Option<String> {
+        let (first, rest) = value.split_once('/')?;
+        let (before_last, last) = value.rsplit_once('/')?;
+        if self.provider_tokens.contains(&last.to_ascii_lowercase()) {
+            // `model/provider` 或 `qoder/mode-xxx/Qoder`：去掉尾部 provider。
+            Some(before_last.to_string())
+        } else if self.provider_tokens.contains(&first.to_ascii_lowercase()) {
+            // `provider/model`：去掉头部 provider。
+            Some(rest.to_string())
+        } else {
+            // 兼容旧的 `openai/gpt-5.4` 等前缀剥离习惯，未知前缀默认取最后一段。
+            Some(last.to_string())
+        }
+    }
+
+    fn canonicalize_codex(&self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(key) = self.known_key(&lower) {
+            return key;
+        }
+        if let Some(target) = self.route_target(&lower, "") {
+            return self
+                .known_key(&target.to_ascii_lowercase())
+                .unwrap_or_else(|| target.to_ascii_lowercase());
+        }
+        let mut current = lower;
+        for _ in 0..2 {
+            let Some(stripped) = self.strip_provider_wrapper(&current) else {
+                break;
+            };
+            if stripped == current {
+                break;
+            }
+            current = stripped;
+            if let Some(key) = self.known_key(&current) {
+                return key;
+            }
+            if let Some(target) = self.route_target(&current, "") {
+                return self
+                    .known_key(&target.to_ascii_lowercase())
+                    .unwrap_or_else(|| target.to_ascii_lowercase());
+            }
+        }
+        // `qwen3.8-max@chat` 一类的变体后缀只在基础模型已知时归并。
+        if let Some((prefix, _)) = current.split_once('@') {
+            let prefix = prefix.to_ascii_lowercase();
+            if let Some(key) = self.known_key(&prefix).or_else(|| {
+                self.route_target(&prefix, "")
+                    .and_then(|target| self.known_key(&target.to_ascii_lowercase()))
+            }) {
+                return key;
+            }
+        }
+        current
+    }
+
+    fn canonicalize(&self, raw: &str, app_type: &str) -> String {
+        if app_type == "codex" {
+            self.canonicalize_codex(raw)
+        } else {
+            raw.to_owned()
+        }
+    }
+
+    /// 行的归一模型 key（小写）。`base_model` 已按 pricing_model/model 取好。
+    fn canonical_key_for_row(
+        &self,
+        base_model: &str,
+        request_model: Option<&str>,
+        provider_id: &str,
+        app_type: &str,
+    ) -> String {
+        if app_type != "codex" {
+            return base_model.to_owned();
+        }
+        if provider_id == "_codex_session" && is_codex_session_truncated_model(base_model) {
+            return CODEX_SESSION_UNCLASSIFIED_MODEL.to_string();
+        }
+        if base_model.eq_ignore_ascii_case("auto") {
+            if let Some(request_model) = request_model
+                .map(str::trim)
+                .filter(|request_model| !request_model.is_empty())
+            {
+                if let Some(target) = self.route_target(
+                    &request_model.to_ascii_lowercase(),
+                    &provider_id.to_ascii_lowercase(),
+                ) {
+                    return self.canonicalize_codex(&target);
+                }
+                return self.canonicalize_codex(request_model);
+            }
+        }
+        self.canonicalize_codex(base_model)
+    }
+
+    fn model_id_for_key(&self, key: &str) -> String {
+        self.canonical_ids
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| key.to_owned())
+    }
+
+    fn display_for_key(&self, key: &str) -> String {
+        let lower = key.to_ascii_lowercase();
+        self.display_names
+            .get(key)
+            .or_else(|| self.display_names.get(&lower))
+            .cloned()
+            .or_else(|| {
+                self.canonical_ids
+                    .get(key)
+                    .or_else(|| self.canonical_ids.get(&lower))
+                    .cloned()
+            })
+            .unwrap_or_else(|| key.to_owned())
+    }
+
+    #[cfg(test)]
+    fn display(&self, model: &str) -> String {
+        self.display_for_key(&self.canonicalize_codex(model))
+    }
+
+    fn display_for_log(&self, model: &str, app_type: &str, provider_id: &str) -> String {
+        let key = self.canonical_key_for_row(model, None, provider_id, app_type);
+        self.display_for_key(&key)
+    }
+
+    fn fill_log(&self, log: &mut RequestLogDetail) {
+        // `auto` 只是占位回显，展示时按同一行的路由归属解析；其余行展示真实回显模型。
+        let model_display = if log.model.eq_ignore_ascii_case("auto") {
+            let key = self.canonical_key_for_row(
+                &log.model,
+                log.request_model.as_deref(),
+                &log.provider_id,
+                &log.app_type,
+            );
+            self.display_for_key(&key)
+        } else {
+            self.display_for_log(&log.model, &log.app_type, &log.provider_id)
+        };
+        log.model_display_name = model_display;
+        log.request_model_display_name = log
+            .request_model
+            .as_deref()
+            .map(|model| self.display_for_log(model, &log.app_type, &log.provider_id));
+        log.pricing_model_display_name = log
+            .pricing_model
+            .as_deref()
+            .map(|model| self.display_for_log(model, &log.app_type, &log.provider_id));
+    }
+
+    /// 展示/筛选某规范模型时需要匹配的全部原始模型写法（全部小写）。
+    fn raw_variants_for_key(&self, target_key: &str) -> Vec<String> {
+        let mut variants = HashSet::new();
+        variants.insert(target_key.to_ascii_lowercase());
+        variants.insert(self.model_id_for_key(target_key).to_ascii_lowercase());
+        for (raw, key) in &self.aliases {
+            if key == target_key {
+                variants.insert(raw.clone());
+            }
+        }
+        for (slug, entries) in &self.routes {
+            for (_, target) in entries {
+                let key = self.canonicalize_codex(target);
+                if key == target_key {
+                    variants.insert(slug.clone());
+                    variants.insert(target.to_ascii_lowercase());
+                }
+            }
+        }
+        if target_key == CODEX_SESSION_UNCLASSIFIED_MODEL {
+            for name in CODEX_SESSION_TRUNCATED_MODELS {
+                variants.insert((*name).to_string());
+            }
+        }
+        let mut variants: Vec<String> = variants.into_iter().collect();
+        variants.sort();
+        variants
+    }
+}
+
+/// 收集 Codex 某规范模型在真实库中出现过的全部原始模型写法（小写）。
+///
+/// 目录/路由能覆盖绝大多数写法；再扫一遍已落库的不同模型值，兜住旧版本
+/// 遗留、当前目录里没有的历史名称（如早期带 provider 包装的名称）。
+fn codex_model_filter_variants(
+    conn: &Connection,
+    names: &UsageModelNames,
+    target_key: &str,
+) -> Result<Vec<String>, AppError> {
+    let mut variants: HashSet<String> = names
+        .raw_variants_for_key(target_key)
+        .into_iter()
+        .map(|variant| variant.to_ascii_lowercase())
+        .collect();
+    let collect = |table: &str, variants: &mut HashSet<String>| -> Result<(), AppError> {
+        let sql = format!(
+            "SELECT DISTINCT COALESCE(NULLIF(pricing_model, ''), model), COALESCE(provider_id, '')
+             FROM {table}
+             WHERE app_type = 'codex'"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (raw, provider_id) = row?;
+            if raw.eq_ignore_ascii_case("auto") {
+                continue;
+            }
+            if names.canonical_key_for_row(&raw, None, &provider_id, "codex") == target_key {
+                variants.insert(raw.to_ascii_lowercase());
+            }
+        }
+        Ok(())
+    };
+    collect("proxy_request_logs", &mut variants)?;
+    collect("usage_daily_rollups", &mut variants)?;
+    let mut variants: Vec<String> = variants.into_iter().collect();
+    variants.sort();
+    Ok(variants)
 }
 
 /// 把 Dashboard 顶部的 Provider/模型筛选追加到查询条件。
 ///
 /// Provider 按展示名精确匹配（复用 [`provider_name_coalesce`]，会话占位行的
-/// 可读名如 "Claude (Session)" 也能选中）；模型按 [`effective_model_sql`] 匹配。
+/// 可读名如 "Claude (Session)" 也能选中）；Codex 模型按归一后的展示口径匹配，
+/// 使历史包装名（`xxx/Qoder`、`mode-*`）与干净模型名命中同一个筛选项。
 /// 注意：传入 `provider_name` 时调用方必须把 [`providers_join`] 拼进 FROM，
 /// 否则 `{provider_alias}.name` 无法解析。
+#[allow(clippy::too_many_arguments)]
 fn push_provider_model_filters(
+    conn: &Connection,
     conditions: &mut Vec<String>,
     params: &mut Vec<Box<dyn rusqlite::ToSql>>,
     log_alias: &str,
     provider_alias: &str,
     provider_name: Option<&str>,
     model: Option<&str>,
-) {
+    app_type: Option<&str>,
+) -> Result<(), AppError> {
     if let Some(name) = provider_name {
         conditions.push(format!(
             "{} = ?",
@@ -305,10 +845,52 @@ fn push_provider_model_filters(
         ));
         params.push(Box::new(name.to_string()));
     }
-    if let Some(m) = model {
-        conditions.push(format!("{} = ?", effective_model_sql(log_alias)));
-        params.push(Box::new(m.to_string()));
+    let Some(model) = model else {
+        return Ok(());
+    };
+
+    let raw_model = raw_effective_model_sql(log_alias);
+    if app_type.is_some_and(|app| app != "codex") {
+        conditions.push(format!("{raw_model} = ?"));
+        params.push(Box::new(model.to_string()));
+        return Ok(());
     }
+
+    let names = UsageModelNames::load(conn, app_type, provider_name)?;
+    let target_key = names.canonicalize(model, "codex");
+    let variants = codex_model_filter_variants(conn, &names, &target_key)?;
+    let (codex_condition, variant_params) = if variants.is_empty() {
+        ("0".to_string(), Vec::new())
+    } else {
+        let placeholders = vec!["?"; variants.len()].join(", ");
+        let requested = requested_usage_model_sql(log_alias);
+        let condition = format!(
+            "(LOWER({raw_model}) IN ({placeholders}) OR \
+             (LOWER({raw_model}) = 'auto' AND LOWER({requested}) IN ({placeholders})))"
+        );
+        let mut bound: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(variants.len() * 2);
+        for variant in &variants {
+            bound.push(Box::new(variant.clone()));
+        }
+        for variant in &variants {
+            bound.push(Box::new(variant.clone()));
+        }
+        (condition, bound)
+    };
+
+    if app_type == Some("codex") {
+        conditions.push(format!("({codex_condition})"));
+        params.extend(variant_params);
+    } else {
+        // 未限定 app_type 时：非 Codex 行保持精确匹配，Codex 行走规范归并。
+        conditions.push(format!(
+            "(({log_alias}.app_type <> 'codex' AND {raw_model} = ?) OR \
+              ({log_alias}.app_type = 'codex' AND {codex_condition}))"
+        ));
+        params.push(Box::new(model.to_string()));
+        params.extend(variant_params);
+    }
+    Ok(())
 }
 
 pub(crate) fn effective_usage_log_filter(log_alias: &str) -> String {
@@ -316,6 +898,7 @@ pub(crate) fn effective_usage_log_filter(log_alias: &str) -> String {
     let proxy_data_source = data_source_expr("proxy_dedup");
     let app_type_match =
         dedup_app_type_match_sql("proxy_dedup.app_type", &format!("{log_alias}.app_type"));
+    let model_match = usage_model_match_sql("proxy_dedup", &format!("{log_alias}.model"));
     format!(
         "NOT (
             {data_source} IN ('session_log', 'codex_session', 'gemini_session', 'opencode_session')
@@ -339,11 +922,7 @@ pub(crate) fn effective_usage_log_filter(log_alias: &str) -> String {
                   AND proxy_dedup.created_at BETWEEN
                       {log_alias}.created_at - {SESSION_PROXY_DEDUP_WINDOW_SECONDS}
                       AND {log_alias}.created_at + {SESSION_PROXY_DEDUP_WINDOW_SECONDS}
-                  AND (
-                      LOWER(proxy_dedup.model) = LOWER({log_alias}.model)
-                      OR LOWER(proxy_dedup.model) = 'unknown'
-                      OR LOWER({log_alias}.model) = 'unknown'
-                  )
+                  AND {model_match}
             )
         )"
     )
@@ -390,6 +969,7 @@ fn proxy_request_id_exists(conn: &Connection, request_id: &str) -> Result<bool, 
 static MATCHING_PROXY_USAGE_LOG_SQL: LazyLock<String> = LazyLock::new(|| {
     let l_data_source = data_source_expr("l");
     let app_type_match = dedup_app_type_match_sql("l.app_type", "?1");
+    let model_match = usage_model_match_sql("l", "?2");
     format!(
         "SELECT EXISTS (
             SELECT 1
@@ -403,11 +983,7 @@ static MATCHING_PROXY_USAGE_LOG_SQL: LazyLock<String> = LazyLock::new(|| {
               AND l.cache_read_tokens = ?5
               AND (l.cache_creation_tokens = ?6 OR ?9 = 1)
               AND l.created_at BETWEEN ?7 - ?8 AND ?7 + ?8
-              AND (
-                  LOWER(l.model) = LOWER(?2)
-                  OR LOWER(l.model) = 'unknown'
-                  OR LOWER(?2) = 'unknown'
-              )
+              AND {model_match}
         )"
     )
 });
@@ -633,13 +1209,15 @@ impl Database {
             params_vec.push(Box::new(at.to_string()));
         }
         push_provider_model_filters(
+            &conn,
             &mut conditions,
             &mut params_vec,
             "l",
             "p",
             provider_name,
             model,
-        );
+            app_type,
+        )?;
 
         let where_clause = if conditions.is_empty() {
             String::new()
@@ -668,13 +1246,15 @@ impl Database {
             rollup_params.push(Box::new(at.to_string()));
         }
         push_provider_model_filters(
+            &conn,
             &mut rollup_conditions,
             &mut rollup_params,
             "r",
             "p2",
             provider_name,
             model,
-        );
+            app_type,
+        )?;
 
         let rollup_where = if rollup_conditions.is_empty() {
             String::new()
@@ -787,13 +1367,15 @@ impl Database {
             detail_params.push(Box::new(end));
         }
         push_provider_model_filters(
+            &conn,
             &mut detail_conditions,
             &mut detail_params,
             "l",
             "p",
             provider_name,
             model,
-        );
+            None,
+        )?;
         let detail_where = format!("WHERE {}", detail_conditions.join(" AND "));
         let detail_join = if provider_name.is_some() {
             providers_join("l", "p")
@@ -811,13 +1393,15 @@ impl Database {
             &rollup_bounds,
         );
         push_provider_model_filters(
+            &conn,
             &mut rollup_conditions,
             &mut rollup_params,
             "r",
             "p2",
             provider_name,
             model,
-        );
+            None,
+        )?;
         let rollup_where = if rollup_conditions.is_empty() {
             String::new()
         } else {
@@ -967,13 +1551,15 @@ impl Database {
                 extra_params.push(Box::new(at.to_string()));
             }
             push_provider_model_filters(
+                &conn,
                 &mut extra_conditions,
                 &mut extra_params,
                 "l",
                 "p",
                 provider_name,
                 model,
-            );
+                app_type,
+            )?;
             let extra_filter = extra_conditions
                 .iter()
                 .map(|c| format!("AND {c}"))
@@ -1080,13 +1666,15 @@ impl Database {
             extra_params.push(Box::new(at.to_string()));
         }
         push_provider_model_filters(
+            &conn,
             &mut extra_conditions,
             &mut extra_params,
             "l",
             "p",
             provider_name,
             model,
-        );
+            app_type,
+        )?;
         let extra_filter = extra_conditions
             .iter()
             .map(|c| format!("AND {c}"))
@@ -1163,13 +1751,15 @@ impl Database {
             rollup_params.push(Box::new(at.to_string()));
         }
         push_provider_model_filters(
+            &conn,
             &mut rollup_conditions,
             &mut rollup_params,
             "r",
             "p2",
             provider_name,
             model,
-        );
+            app_type,
+        )?;
 
         let rollup_where = if rollup_conditions.is_empty() {
             String::new()
@@ -1295,13 +1885,15 @@ impl Database {
             detail_params.push(Box::new(at.to_string()));
         }
         push_provider_model_filters(
+            &conn,
             &mut detail_conditions,
             &mut detail_params,
             "l",
             "p",
             provider_name,
             model,
-        );
+            app_type,
+        )?;
         let detail_where = if detail_conditions.is_empty() {
             String::new()
         } else {
@@ -1322,13 +1914,15 @@ impl Database {
             rollup_params.push(Box::new(at.to_string()));
         }
         push_provider_model_filters(
+            &conn,
             &mut rollup_conditions,
             &mut rollup_params,
             "r",
             "p2",
             provider_name,
             model,
-        );
+            app_type,
+        )?;
         let rollup_where = if rollup_conditions.is_empty() {
             String::new()
         } else {
@@ -1460,13 +2054,15 @@ impl Database {
             detail_params.push(Box::new(at.to_string()));
         }
         push_provider_model_filters(
+            &conn,
             &mut detail_conditions,
             &mut detail_params,
             "l",
             "p",
             provider_name,
             model,
-        );
+            app_type,
+        )?;
         let detail_where = if detail_conditions.is_empty() {
             String::new()
         } else {
@@ -1492,13 +2088,15 @@ impl Database {
             rollup_params.push(Box::new(at.to_string()));
         }
         push_provider_model_filters(
+            &conn,
             &mut rollup_conditions,
             &mut rollup_params,
             "r",
             "p2",
             provider_name,
             model,
-        );
+            app_type,
+        )?;
         let rollup_where = if rollup_conditions.is_empty() {
             String::new()
         } else {
@@ -1510,27 +2108,22 @@ impl Database {
             String::new()
         };
 
-        // UNION detail logs + rollup data
-        //
-        // 分组键用「有效计价模型」：pricing_model 非空时优先（成本就是按它的
-        // 定价算的，金额与定价表自洽），NULL/'' 回落 model。默认 response 计价
-        // 模式下两者相同，行为不变；request 模式 + 路由接管下，钱挂在实际计价
-        // 基准名下，而不是上游回显/客户端别名名下。
+        // 先按原始「有效计价模型」分组，再在 Rust 侧按统一模型名归并。
+        // pricing_model 仍作为计价基准保留，模型名归一只影响展示与筛选。
         let fresh_input_detail = fresh_input_sql("l");
         let fresh_input_rollup = fresh_input_sql("r");
-        let detail_model = effective_model_sql("l");
-        let rollup_model = effective_model_sql("r");
+        let raw_detail_model = raw_effective_model_sql("l");
+        let raw_rollup_model = raw_effective_model_sql("r");
         let sql = format!(
             "SELECT
-                model,
-                SUM(request_count) as request_count,
-                SUM(total_tokens) as total_tokens,
-                SUM(cache_tokens) as cache_tokens,
-                SUM(cache_read_tokens) as cache_read_tokens,
-                SUM(fresh_input_tokens) as fresh_input_tokens,
-                SUM(total_cost) as total_cost
+                app_type, base_model, request_model, provider_id,
+                request_count, total_tokens, cache_tokens, cache_read_tokens,
+                fresh_input_tokens, total_cost
             FROM (
-                SELECT {detail_model} as model,
+                SELECT {} as app_type,
+                    {raw_detail_model} as base_model,
+                    COALESCE(l.request_model, '') as request_model,
+                    COALESCE(l.provider_id, '') as provider_id,
                     COUNT(*) as request_count,
                     COALESCE(SUM({fresh_input_detail} + l.output_tokens), 0) as total_tokens,
                     COALESCE(SUM(l.cache_read_tokens + l.cache_creation_tokens), 0) as cache_tokens,
@@ -1540,9 +2133,12 @@ impl Database {
                 FROM proxy_request_logs l
                 {detail_join}
                 {detail_where}
-                GROUP BY {detail_model}
+                GROUP BY 1, 2, 3, 4
                 UNION ALL
-                SELECT {rollup_model},
+                SELECT {},
+                    {raw_rollup_model},
+                    COALESCE(r.request_model, ''),
+                    COALESCE(r.provider_id, ''),
                     COALESCE(SUM(r.request_count), 0),
                     COALESCE(SUM({fresh_input_rollup} + r.output_tokens), 0),
                     COALESCE(SUM(r.cache_read_tokens + r.cache_creation_tokens), 0),
@@ -1552,52 +2148,129 @@ impl Database {
                 FROM usage_daily_rollups r
                 {rollup_join}
                 {rollup_where}
-                GROUP BY {rollup_model}
+                GROUP BY 1, 2, 3, 4
             )
-            GROUP BY model
-            ORDER BY total_cost DESC"
+            ORDER BY base_model, request_model, provider_id",
+            folded_app_type_sql("l.app_type"),
+            folded_app_type_sql("r.app_type"),
         );
 
         let mut stmt = conn.prepare(&sql)?;
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = detail_params;
         params.extend(rollup_params);
         let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
-        let row_mapper = |row: &rusqlite::Row| {
-            let request_count: i64 = row.get(1)?;
-            let total_tokens: i64 = row.get(2)?;
-            let cache_tokens: i64 = row.get(3)?;
-            let cache_read_tokens: i64 = row.get(4)?;
-            let fresh_input: i64 = row.get(5)?;
-            let total_cost: f64 = row.get(6)?;
-            let avg_cost = if request_count > 0 {
-                total_cost / request_count as f64
-            } else {
-                0.0
-            };
-            let cacheable_input = fresh_input + cache_tokens;
-            let cache_hit_rate = if cacheable_input > 0 {
-                cache_read_tokens as f64 / cacheable_input as f64
-            } else {
-                0.0
-            };
+        let model_names = UsageModelNames::load(&conn, app_type, provider_name)?;
+        let rows = stmt.query_map(param_refs.as_slice(), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, f64>(9)?,
+            ))
+        })?;
 
-            Ok(ModelStats {
-                model: row.get(0)?,
-                request_count: request_count as u64,
-                total_tokens: total_tokens as u64,
-                cache_tokens: cache_tokens as u64,
-                cache_hit_rate,
-                total_cost: format!("{total_cost:.6}"),
-                avg_cost_per_request: format!("{avg_cost:.6}"),
-            })
-        };
-
-        let rows = stmt.query_map(param_refs.as_slice(), row_mapper)?;
-
-        let mut stats = Vec::new();
-        for row in rows {
-            stats.push(row?);
+        struct Accumulator {
+            app_type: String,
+            canonical_key: String,
+            model: String,
+            request_count: u64,
+            total_tokens: u64,
+            cache_tokens: u64,
+            cache_read_tokens: u64,
+            fresh_input_tokens: u64,
+            total_cost: f64,
         }
+        let mut merged: HashMap<String, Accumulator> = HashMap::new();
+        for row in rows {
+            let (
+                row_app_type,
+                base_model,
+                request_model,
+                provider_id,
+                request_count,
+                total_tokens,
+                cache_tokens,
+                cache_read_tokens,
+                fresh_input_tokens,
+                total_cost,
+            ) = row?;
+            let canonical_key = model_names.canonical_key_for_row(
+                &base_model,
+                Some(&request_model),
+                &provider_id,
+                &row_app_type,
+            );
+            let model = if row_app_type == "codex" {
+                model_names.model_id_for_key(&canonical_key)
+            } else {
+                base_model
+            };
+            // “全部应用”沿用按模型合并的口径；返回的 model 也是前端行与筛选项的唯一标识。
+            let entry = merged.entry(model.clone()).or_insert_with(|| Accumulator {
+                app_type: row_app_type,
+                canonical_key,
+                model,
+                request_count: 0,
+                total_tokens: 0,
+                cache_tokens: 0,
+                cache_read_tokens: 0,
+                fresh_input_tokens: 0,
+                total_cost: 0.0,
+            });
+            entry.request_count += request_count.max(0) as u64;
+            entry.total_tokens += total_tokens.max(0) as u64;
+            entry.cache_tokens += cache_tokens.max(0) as u64;
+            entry.cache_read_tokens += cache_read_tokens.max(0) as u64;
+            entry.fresh_input_tokens += fresh_input_tokens.max(0) as u64;
+            entry.total_cost += total_cost;
+        }
+
+        let mut stats: Vec<ModelStats> = merged
+            .into_values()
+            .map(|entry| {
+                let avg_cost = if entry.request_count > 0 {
+                    entry.total_cost / entry.request_count as f64
+                } else {
+                    0.0
+                };
+                let cacheable_input = entry.fresh_input_tokens + entry.cache_tokens;
+                let cache_hit_rate = if cacheable_input > 0 {
+                    entry.cache_read_tokens as f64 / cacheable_input as f64
+                } else {
+                    0.0
+                };
+                let display_name = if entry.app_type == "codex" {
+                    model_names.display_for_key(&entry.canonical_key)
+                } else {
+                    model_names.display_for_key(&entry.model)
+                };
+                ModelStats {
+                    display_name,
+                    model: entry.model,
+                    request_count: entry.request_count,
+                    total_tokens: entry.total_tokens,
+                    cache_tokens: entry.cache_tokens,
+                    cache_hit_rate,
+                    total_cost: format!("{:.6}", entry.total_cost),
+                    avg_cost_per_request: format!("{avg_cost:.6}"),
+                }
+            })
+            .collect();
+        stats.sort_by(|a, b| {
+            let a_cost: f64 = a.total_cost.parse().unwrap_or(0.0);
+            let b_cost: f64 = b.total_cost.parse().unwrap_or(0.0);
+            b_cost
+                .partial_cmp(&a_cost)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.request_count.cmp(&a.request_count))
+                .then_with(|| a.model.cmp(&b.model))
+        });
 
         Ok(stats)
     }
@@ -1623,13 +2296,15 @@ impl Database {
         // 与 Dashboard 顶部下拉筛选同口径：Provider 按展示名精确匹配（会话占位
         // 行如 "Claude (Session)" 也能命中），模型按有效计价模型匹配。
         push_provider_model_filters(
+            &conn,
             &mut conditions,
             &mut params,
             "l",
             "p",
             filters.provider_name.as_deref(),
             filters.model.as_deref(),
-        );
+            filters.app_type.as_deref(),
+        )?;
         if let Some(status) = filters.status_code {
             conditions.push("l.status_code = ?".to_string());
             params.push(Box::new(status as i64));
@@ -1687,10 +2362,16 @@ impl Database {
 
         let mut logs = Vec::new();
         let mut pricing_cache = HashMap::new();
+        let model_names = UsageModelNames::load(
+            &conn,
+            filters.app_type.as_deref(),
+            filters.provider_name.as_deref(),
+        )?;
 
         for row in rows {
             let mut log = row?;
             Self::maybe_backfill_log_costs(&conn, &mut log, &mut pricing_cache)?;
+            model_names.fill_log(&mut log);
             logs.push(log);
         }
 
@@ -1716,7 +2397,7 @@ impl Database {
                     input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                     input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
                     is_streaming, latency_ms, first_token_ms, duration_ms,
-                    status_code, error_message, created_at, l.data_source, l.pricing_model,
+                    status_code, error_message, l.created_at, l.data_source, l.pricing_model,
                     l.input_token_semantics
              FROM proxy_request_logs l
              LEFT JOIN providers p ON l.provider_id = p.id AND l.app_type = p.app_type
@@ -1728,6 +2409,12 @@ impl Database {
             Ok(mut detail) => {
                 let mut pricing_cache = HashMap::new();
                 Self::maybe_backfill_log_costs(&conn, &mut detail, &mut pricing_cache)?;
+                UsageModelNames::load(
+                    &conn,
+                    Some(&detail.app_type),
+                    detail.provider_name.as_deref(),
+                )?
+                .fill_log(&mut detail);
                 Ok(Some(detail))
             }
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
@@ -2541,10 +3228,20 @@ mod tests {
 
     fn create_legacy_nullable_logs_table(conn: &Connection) -> Result<(), AppError> {
         conn.execute(
+            "CREATE TABLE providers (id TEXT, app_type TEXT, settings_config TEXT)",
+            [],
+        )?;
+        conn.execute(
+            "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)",
+            [],
+        )?;
+        conn.execute(
             "CREATE TABLE proxy_request_logs (
                 request_id TEXT PRIMARY KEY,
                 app_type TEXT NOT NULL,
                 model TEXT NOT NULL,
+                request_model TEXT,
+                provider_id TEXT,
                 input_tokens INTEGER NOT NULL,
                 output_tokens INTEGER NOT NULL,
                 cache_read_tokens INTEGER NOT NULL,
@@ -2555,6 +3252,695 @@ mod tests {
             )",
             [],
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_auto_model_uses_pinned_route_for_stats_and_dedup() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let model = "mode-63750b27bd9d40f29900ce69396e0669";
+        let slug = format!("{model}/Qoder");
+        {
+            let conn = lock_conn!(db.conn);
+            let source = serde_json::json!({"modelCatalog": {"models": [{"model": model, "displayName": "Kimi-K3.2-Flash"}]}});
+            let aggregate = serde_json::json!({
+                "modelCatalog": {"models": [{"model": slug, "displayName": "Kimi-K3.2-Flash / Qoder"}]},
+                "codexAggregateRoutes": {slug.clone(): {"providerId": "qoder-local-hub", "model": model}}
+            });
+            for (id, config) in [
+                ("qoder-local-hub", source),
+                ("codex-multi-provider", aggregate),
+            ] {
+                conn.execute("INSERT INTO providers (id, app_type, name, settings_config) VALUES (?1, 'codex', ?1, ?2)", params![id, config.to_string()])?;
+            }
+            for (id, provider, recorded_model, source) in [
+                ("auto-proxy", "qoder-local-hub", "auto", "proxy"),
+                (
+                    "auto-session-duplicate",
+                    "_codex_session",
+                    model,
+                    "codex_session",
+                ),
+                (
+                    "different-session",
+                    "_codex_session",
+                    "different-model",
+                    "codex_session",
+                ),
+            ] {
+                insert_usage_log(
+                    &conn,
+                    id,
+                    "codex",
+                    provider,
+                    recorded_model,
+                    source,
+                    1000,
+                    18346,
+                    70,
+                    768,
+                    0,
+                    200,
+                    "0",
+                )?;
+            }
+            conn.execute("UPDATE proxy_request_logs SET request_model = ?1, pricing_model = 'auto' WHERE request_id = 'auto-proxy'", [&slug])?;
+            let key = DedupKey {
+                app_type: "codex",
+                model,
+                input_tokens: 18346,
+                output_tokens: 70,
+                cache_read_tokens: 768,
+                cache_creation_tokens: 0,
+                created_at: 1000,
+            };
+            assert!(should_skip_session_insert(&conn, "new-session", &key)?);
+            assert!(!has_matching_proxy_usage_log(
+                &conn,
+                &DedupKey {
+                    model: "different-model",
+                    ..key
+                }
+            )?);
+        }
+        assert_eq!(
+            db.get_usage_summary(Some(0), Some(2000), Some("codex"), None, None)?
+                .total_requests,
+            2
+        );
+        let stats = db.get_model_stats(Some(0), Some(2000), Some("codex"), None, None)?;
+        assert_eq!(stats.iter().map(|s| s.request_count).sum::<u64>(), 2);
+        let pinned = stats.iter().find(|s| s.model == model).unwrap();
+        assert_eq!(pinned.display_name, "Kimi-K3.2-Flash");
+        assert_eq!(pinned.request_count, 1);
+        assert!(!stats.iter().any(|s| s.model == "auto"));
+        let logs = db.get_request_logs(
+            &LogFilters {
+                model: Some(model.to_owned()),
+                ..Default::default()
+            },
+            0,
+            10,
+        )?;
+        assert_eq!(logs.total, 1);
+        assert_eq!(logs.data[0].model, "auto");
+        assert_eq!(
+            logs.data[0].request_model_display_name.as_deref(),
+            Some("Kimi-K3.2-Flash")
+        );
+        let detail = db.get_request_detail("auto-proxy")?.unwrap();
+        assert_eq!(detail.request_model.as_deref(), Some(slug.as_str()));
+        assert_eq!(detail.pricing_model.as_deref(), Some("auto"));
+        assert_eq!(detail.total_cost_usd, "0");
+        let conn = lock_conn!(db.conn);
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM proxy_request_logs", [], |row| row
+                .get::<_, i64>(0))?,
+            3
+        );
+        // 具体上游回显不能被请求名覆盖；跨供应商的路由也不能借来去重。
+        conn.execute("UPDATE proxy_request_logs SET model = 'actual-other-model' WHERE request_id = 'auto-proxy'", [])?;
+        let key = DedupKey {
+            app_type: "codex",
+            model,
+            input_tokens: 18346,
+            output_tokens: 70,
+            cache_read_tokens: 768,
+            cache_creation_tokens: 0,
+            created_at: 1000,
+        };
+        assert!(!has_matching_proxy_usage_log(&conn, &key)?);
+        conn.execute("UPDATE proxy_request_logs SET model = 'auto', provider_id = 'another-provider' WHERE request_id = 'auto-proxy'", [])?;
+        assert!(!has_matching_proxy_usage_log(&conn, &key)?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_auto_model_uses_route_history_for_dedup_after_route_removed() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let model = "mode-63750b27bd9d40f29900ce69396e0669";
+        let slug = format!("{model}/Qoder");
+        {
+            let conn = lock_conn!(db.conn);
+            // 模拟聚合路由已移除，但 settings.codex_aggregate_route_history 仍保留历史映射。
+            let aggregate = serde_json::json!({
+                "modelCatalog": {"models": []},
+                "codexAggregateRoutes": {}
+            });
+            conn.execute(
+                "INSERT INTO providers (id, app_type, name, settings_config) VALUES ('codex-multi-provider', 'codex', 'Codex Multi Provider', ?1)",
+                params![aggregate.to_string()],
+            )?;
+            let history = serde_json::json!({ slug.clone(): model });
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('codex_aggregate_route_history', ?1)",
+                params![history.to_string()],
+            )?;
+            for (id, provider, recorded_model, source) in [
+                ("auto-proxy-hist", "qoder-local-hub", "auto", "proxy"),
+                (
+                    "auto-session-hist-dup",
+                    "_codex_session",
+                    model,
+                    "codex_session",
+                ),
+            ] {
+                insert_usage_log(
+                    &conn,
+                    id,
+                    "codex",
+                    provider,
+                    recorded_model,
+                    source,
+                    1000,
+                    18346,
+                    70,
+                    768,
+                    0,
+                    200,
+                    "0",
+                )?;
+            }
+            conn.execute(
+                "UPDATE proxy_request_logs SET request_model = ?1, pricing_model = 'auto' WHERE request_id = 'auto-proxy-hist'",
+                [&slug],
+            )?;
+            let key = DedupKey {
+                app_type: "codex",
+                model,
+                input_tokens: 18346,
+                output_tokens: 70,
+                cache_read_tokens: 768,
+                cache_creation_tokens: 0,
+                created_at: 1005,
+            };
+            assert!(
+                should_skip_session_insert(&conn, "new-session-hist", &key)?,
+                "已移除聚合路由但命中历史映射时，导入去重应跳过重复会话记录"
+            );
+        }
+        assert_eq!(
+            db.get_usage_summary(Some(0), Some(2000), Some("codex"), None, None)?
+                .total_requests,
+            1,
+            "历史路由映射应消除 auto 代理记录与 codex_session 的重复统计"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_usage_names_keep_ids_and_use_catalog_before_pricing() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+        conn.execute("INSERT INTO model_pricing (model_id, display_name, input_cost_per_million, output_cost_per_million) VALUES ('mode-test', 'Pricing name', '0', '0')", [])?;
+        conn.execute("INSERT INTO providers (id, app_type, name, settings_config) VALUES ('source', 'codex', 'Source', ?1)", [serde_json::json!({"modelCatalog": {"models": [{"model": "mode-test", "displayName": "Catalog name"}]}}).to_string()])?;
+        let names = UsageModelNames::load(&conn, Some("codex"), None)?;
+        assert_eq!(names.display("MODE-TEST"), "Catalog name");
+        assert_eq!(names.display("qoder/mode-test/Qoder"), "Catalog name");
+        assert_eq!(names.display("removed-mode-id"), "removed-mode-id");
+        conn.execute("UPDATE providers SET settings_config = ?1 WHERE id = 'source'", [serde_json::json!({"modelCatalog":{"models":[{"model":"Readable name","displayName":"Catalog name","aliases":["mode-test"]}]}}).to_string()])?;
+        let renamed = UsageModelNames::load(&conn, Some("codex"), None)?;
+        assert_eq!(renamed.display("qoder/mode-test/Qoder"), "Catalog name");
+        assert_eq!(names.display("auto"), "auto");
+        Ok(())
+    }
+
+    #[test]
+    fn test_usage_names_avoid_colliding_display_ids() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+        conn.execute(
+            "INSERT OR REPLACE INTO model_pricing (model_id, display_name, input_cost_per_million, output_cost_per_million)
+             VALUES ('gpt-5.6-sol', 'GPT-5.6 Sol', '1', '1'),
+                    ('gpt-6.1-sol', 'GPT-6.1 Sol', '1', '1')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO providers (id, app_type, name, settings_config)
+             VALUES ('token-free', 'codex', 'token-free', ?1)",
+            [serde_json::json!({
+                "modelCatalog": {"models": [
+                    {"model": "gpt-5.6-sol", "displayName": "gpt-6.1-sol"}
+                ]}
+            })
+            .to_string()],
+        )?;
+        let names = UsageModelNames::load(&conn, Some("codex"), None)?;
+        assert_eq!(names.display("gpt-5.6-sol"), "GPT-5.6 Sol");
+        assert_eq!(names.display("gpt-6.1-sol"), "GPT-6.1 Sol");
+        Ok(())
+    }
+
+    #[test]
+    fn test_codex_model_names_merge_historical_variants_and_rollups() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let mode = "mode-63750b27bd9d40f29900ce69396e0669";
+        let mode_slug = format!("{mode}/Qoder");
+        let qoder_mode = format!("qoder/{mode}");
+        let qoder_mode_slug = format!("qoder/{mode}/Qoder");
+        let start = local_ts(2026, 12, 20, 0, 0, 0);
+        let end = local_ts(2026, 12, 22, 23, 59, 0);
+
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "INSERT OR REPLACE INTO model_pricing (model_id, display_name, input_cost_per_million, output_cost_per_million)
+                 VALUES ('gpt-5.6-sol', 'GPT-5.6 Sol', '1', '1'),
+                        ('gpt-6.1-sol', 'GPT-6.1 Sol', '1', '1')",
+                [],
+            )?;
+            let mut aggregate_config = serde_json::json!({
+                "modelCatalog": {"models": [
+                    {"model": "Kimi-K3.2-Flash/Qoder", "displayName": "Kimi-K3.2-Flash / Qoder"},
+                    {"model": "qwen4-max/dashscope-chat", "displayName": "qwen4-max / dashscope-chat"}
+                ]},
+                "codexAggregateRoutes": {
+                    "Kimi-K3.2-Flash/Qoder": {"providerId": "qoder-local-hub", "model": "Kimi-K3.2-Flash"},
+                    "qwen4-max/dashscope-chat": {"providerId": "p-dash", "model": "qwen4-max"}
+                }
+            });
+            aggregate_config["codexAggregateRoutes"][mode_slug.as_str()] =
+                serde_json::json!({"providerId": "qoder-local-hub", "model": mode});
+            let providers = [
+                (
+                    "qoder-local-hub",
+                    "Qoder",
+                    serde_json::json!({
+                        "modelCatalog": {"models": [{
+                            "model": "Kimi-K3.2-Flash",
+                            "displayName": "Kimi-K3.2-Flash",
+                            "aliases": [mode]
+                        }]}
+                    }),
+                ),
+                (
+                    "p-dash",
+                    "dashscope-chat",
+                    serde_json::json!({
+                        "modelCatalog": {"models": [{
+                            "model": "qwen4-max",
+                            "displayName": "qwen4-max"
+                        }]}
+                    }),
+                ),
+                (
+                    "p-token",
+                    "token-free",
+                    serde_json::json!({
+                        "modelCatalog": {"models": [
+                            {"model": "gpt-5.6-sol", "displayName": "gpt-6.1-sol"},
+                            {"model": "gpt-6.1-sol", "displayName": "gpt-6.1-sol"}
+                        ]}
+                    }),
+                ),
+                (
+                    "codex-multi-provider",
+                    "Codex Multi Provider",
+                    aggregate_config,
+                ),
+            ];
+            for (id, name, cfg) in providers {
+                conn.execute(
+                    "INSERT INTO providers (id, app_type, name, settings_config) VALUES (?1, 'codex', ?2, ?3)",
+                    params![id, name, cfg.to_string()],
+                )?;
+            }
+
+            let detail_ts = local_ts(2026, 12, 22, 10, 0, 0);
+            let rows = [
+                (
+                    "r-qwen-ok",
+                    "p-dash",
+                    "qwen4-max",
+                    "qwen4-max/dashscope-chat",
+                    "qwen4-max",
+                    200,
+                    100,
+                    10,
+                    0,
+                ),
+                (
+                    "r-qwen-fail",
+                    "p-dash",
+                    "qwen4-max/dashscope-chat",
+                    "qwen4-max/dashscope-chat",
+                    "",
+                    502,
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "r-auto",
+                    "qoder-local-hub",
+                    "auto",
+                    mode_slug.as_str(),
+                    "auto",
+                    200,
+                    50,
+                    5,
+                    0,
+                ),
+                (
+                    "r-mode",
+                    "qoder-local-hub",
+                    mode,
+                    mode_slug.as_str(),
+                    mode,
+                    200,
+                    60,
+                    6,
+                    0,
+                ),
+                (
+                    "r-qoder-wrap",
+                    "qoder-local-hub",
+                    qoder_mode.as_str(),
+                    qoder_mode_slug.as_str(),
+                    qoder_mode.as_str(),
+                    200,
+                    70,
+                    7,
+                    0,
+                ),
+                (
+                    "r-readable",
+                    "qoder-local-hub",
+                    "Kimi-K3.2-Flash",
+                    "Kimi-K3.2-Flash/Qoder",
+                    "Kimi-K3.2-Flash",
+                    200,
+                    80,
+                    8,
+                    0,
+                ),
+                (
+                    "r-lower",
+                    "qoder-local-hub",
+                    "kimi-k3.2-flash",
+                    "kimi-k3.2-flash/Qoder",
+                    "kimi-k3.2-flash",
+                    200,
+                    90,
+                    9,
+                    0,
+                ),
+                (
+                    "r-sol",
+                    "p-token",
+                    "gpt-5.6-sol",
+                    "gpt-5.6-sol/token-free",
+                    "gpt-5.6-sol",
+                    200,
+                    10,
+                    1,
+                    0,
+                ),
+                (
+                    "r-61",
+                    "p-token",
+                    "gpt-6.1-sol",
+                    "gpt-6.1-sol/token-free",
+                    "gpt-6.1-sol",
+                    200,
+                    20,
+                    2,
+                    0,
+                ),
+                (
+                    "r-claude",
+                    "p-claude",
+                    "anthropic/claude-sonnet-4-5",
+                    "anthropic/claude-sonnet-4-5",
+                    "anthropic/claude-sonnet-4-5",
+                    200,
+                    30,
+                    3,
+                    0,
+                ),
+            ];
+            for (
+                id,
+                provider,
+                model,
+                request_model,
+                pricing_model,
+                status,
+                input,
+                output,
+                cache_read,
+            ) in rows
+            {
+                let app_type = if id == "r-claude" { "claude" } else { "codex" };
+                conn.execute(
+                    "INSERT INTO proxy_request_logs (
+                        request_id, provider_id, app_type, model, request_model, pricing_model,
+                        input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                        total_cost_usd, latency_ms, status_code, created_at, data_source, input_token_semantics
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, '0', 100, ?10, ?11, 'proxy', 1)",
+                    params![id, provider, app_type, model, request_model, pricing_model, input, output, cache_read, status, detail_ts],
+                )?;
+            }
+            // 日汇总保留历史脏 key：mode 目标 + 带斜杠失败行 + 早期会话截断桶。
+            let rollup_rows = [
+                (
+                    "Kimi-K3.2-Flash",
+                    mode_slug.as_str(),
+                    mode,
+                    "qoder-local-hub",
+                    2,
+                    200,
+                    20,
+                    0,
+                ),
+                (
+                    "qwen4-max/dashscope-chat",
+                    "qwen4-max/dashscope-chat",
+                    "",
+                    "p-dash",
+                    1,
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "dashscope-chat",
+                    "dashscope-chat",
+                    "",
+                    "_codex_session",
+                    3,
+                    30,
+                    3,
+                    0,
+                ),
+            ];
+            for (model, request_model, pricing_model, provider, count, input, output, cache_read) in
+                rollup_rows
+            {
+                conn.execute(
+                    "INSERT INTO usage_daily_rollups (
+                        date, app_type, provider_id, model, request_model, pricing_model,
+                        request_count, success_count, input_tokens, output_tokens,
+                        cache_read_tokens, cache_creation_tokens, total_cost_usd,
+                        avg_latency_ms, input_token_semantics
+                     ) VALUES ('2026-12-21', 'codex', ?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, 0, '0', 100, 2)",
+                    params![provider, model, request_model, pricing_model, count, input, output, cache_read],
+                )?;
+            }
+        }
+
+        let stats = db.get_model_stats(Some(start), Some(end), Some("codex"), None, None)?;
+        assert!(!stats.iter().any(|s| s.model == "auto"
+            || s.model.contains('/')
+            || s.model.starts_with("mode-")
+            || s.model == "dashscope-chat"));
+        let by_model = |name: &str| {
+            stats.iter().find(|s| s.model == name).unwrap_or_else(|| {
+                panic!(
+                    "missing model {name}: {:?}",
+                    stats.iter().map(|s| &s.model).collect::<Vec<_>>()
+                )
+            })
+        };
+        let qwen = by_model("qwen4-max");
+        assert_eq!(qwen.request_count, 3);
+        assert_eq!(qwen.total_tokens, 110);
+        assert_eq!(qwen.display_name, "qwen4-max");
+
+        let kimi = by_model("Kimi-K3.2-Flash");
+        assert_eq!(kimi.request_count, 7);
+        assert_eq!(kimi.total_tokens, 55 + 66 + 77 + 88 + 99 + 220);
+        assert_eq!(kimi.display_name, "Kimi-K3.2-Flash");
+
+        let unclassified = by_model(CODEX_SESSION_UNCLASSIFIED_MODEL);
+        assert_eq!(unclassified.request_count, 3);
+        assert_eq!(unclassified.total_tokens, 33);
+        assert_eq!(unclassified.display_name, "历史会话（模型未区分）");
+
+        assert_eq!(by_model("gpt-5.6-sol").display_name, "GPT-5.6 Sol");
+        assert_eq!(by_model("gpt-6.1-sol").display_name, "gpt-6.1-sol");
+
+        // 旧的 mode-* 筛选值与新的可读名都能命中同一组。
+        let filtered_kimi =
+            db.get_model_stats(Some(start), Some(end), Some("codex"), None, Some(mode))?;
+        assert_eq!(filtered_kimi.len(), 1);
+        assert_eq!(filtered_kimi[0].model, "Kimi-K3.2-Flash");
+        assert_eq!(filtered_kimi[0].request_count, 7);
+
+        let logs = db.get_request_logs(
+            &LogFilters {
+                app_type: Some("codex".to_string()),
+                model: Some("Kimi-K3.2-Flash".to_string()),
+                ..Default::default()
+            },
+            0,
+            20,
+        )?;
+        assert_eq!(logs.total, 5);
+        assert!(logs
+            .data
+            .iter()
+            .all(|log| log.model_display_name == "Kimi-K3.2-Flash"));
+        let legacy_logs = db.get_request_logs(
+            &LogFilters {
+                app_type: Some("codex".to_string()),
+                model: Some(mode.to_string()),
+                ..Default::default()
+            },
+            0,
+            20,
+        )?;
+        assert_eq!(legacy_logs.total, 5);
+        // 未限定 app_type 时，Codex 行走规范归并筛选，非 Codex 行仍按原始模型精确匹配。
+        let mixed_logs = db.get_request_logs(
+            &LogFilters {
+                model: Some("qwen4-max".to_string()),
+                ..Default::default()
+            },
+            0,
+            20,
+        )?;
+        assert_eq!(mixed_logs.total, 2);
+        assert!(mixed_logs.data.iter().all(|log| log.app_type == "codex"));
+
+        let summary = db.get_usage_summary(
+            Some(start),
+            Some(end),
+            Some("codex"),
+            None,
+            Some("qwen4-max"),
+        )?;
+        assert_eq!(summary.total_requests, 3);
+
+        let detail = db.get_request_detail("r-mode")?.unwrap();
+        assert_eq!(detail.model_display_name, "Kimi-K3.2-Flash");
+        assert_eq!(
+            detail.request_model_display_name.as_deref(),
+            Some("Kimi-K3.2-Flash")
+        );
+
+        // 非 Codex 的分组名保持原样，不做 Codex 归一。
+        let claude_stats =
+            db.get_model_stats(Some(start), Some(end), Some("claude"), None, None)?;
+        assert_eq!(claude_stats.len(), 1);
+        assert_eq!(claude_stats[0].model, "anthropic/claude-sonnet-4-5");
+        Ok(())
+    }
+
+    /// 在真实数据库上运行本次查询代码；只读连接不会初始化、迁移或回填生产数据。
+    #[test]
+    #[ignore = "requires CC_SWITCH_USAGE_PREFLIGHT_DB pointing to an existing database"]
+    fn test_usage_live_readonly_preflight() -> Result<(), AppError> {
+        let path = std::env::var("CC_SWITCH_USAGE_PREFLIGHT_DB").expect("database path");
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.execute_batch("PRAGMA query_only = ON;")?;
+        let raw: i64 = conn.query_row("SELECT COUNT(*) FROM proxy_request_logs", [], |row| {
+            row.get(0)
+        })?;
+        let db = Database {
+            conn: std::sync::Mutex::new(conn),
+        };
+        let summary = db.get_usage_summary(None, None, Some("codex"), None, None)?;
+        let models = db.get_model_stats(None, None, Some("codex"), None, None)?;
+        assert_eq!(
+            summary.total_requests,
+            models.iter().map(|s| s.request_count).sum::<u64>()
+        );
+        let all_models = db.get_model_stats(None, None, None, None, None)?;
+        assert_eq!(
+            all_models
+                .iter()
+                .map(|stat| &stat.model)
+                .collect::<HashSet<_>>()
+                .len(),
+            all_models.len(),
+            "duplicate model rows across apps"
+        );
+        assert_eq!(
+            db.get_usage_summary(None, None, None, None, None)?
+                .total_requests,
+            all_models
+                .iter()
+                .map(|stat| stat.request_count)
+                .sum::<u64>()
+        );
+        let mut labels = HashSet::new();
+        for stat in &models {
+            assert!(
+                stat.model != "auto"
+                    && !stat.model.starts_with("mode-")
+                    && !stat.model.contains('/'),
+                "dirty model id leaked into stats: {} ({})",
+                stat.model,
+                stat.display_name
+            );
+            assert!(
+                labels.insert(stat.display_name.clone()),
+                "duplicate display label: {} / {}",
+                stat.display_name,
+                stat.model
+            );
+            let filtered =
+                db.get_usage_summary(None, None, Some("codex"), None, Some(&stat.model))?;
+            assert_eq!(
+                filtered.total_requests, stat.request_count,
+                "model filter mismatch for {}",
+                stat.model
+            );
+        }
+        let kimi_logs = db.get_request_logs(
+            &LogFilters {
+                app_type: Some("codex".to_string()),
+                model: Some("Kimi-K3.2-Flash".to_string()),
+                ..Default::default()
+            },
+            0,
+            10,
+        )?;
+        let kimi_legacy_logs = db.get_request_logs(
+            &LogFilters {
+                app_type: Some("codex".to_string()),
+                model: Some("mode-63750b27bd9d40f29900ce69396e0669".to_string()),
+                ..Default::default()
+            },
+            0,
+            10,
+        )?;
+        assert_eq!(kimi_logs.total, kimi_legacy_logs.total);
+        assert!(kimi_logs.total > 0);
+        println!(
+            "{}",
+            serde_json::json!({
+                "rawRows": raw,
+                "codexRequests": summary.total_requests,
+                "kimiRequestLogs": kimi_logs.total,
+                "models": models.iter().map(|stat| serde_json::json!({
+                    "model": stat.model,
+                    "displayName": stat.display_name,
+                    "requestCount": stat.request_count,
+                })).collect::<Vec<_>>(),
+            })
+        );
         Ok(())
     }
 
@@ -3939,6 +5325,45 @@ mod tests {
         assert_eq!(stats[0].cache_tokens, 35);
         assert!((stats[0].cache_hit_rate - (25.0 / 135.0)).abs() < 1e-9);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_get_model_stats_merges_same_model_across_apps() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            for app in ["codex", "claude"] {
+                insert_usage_log(
+                    &conn, app, app, "p1", "kimi-k3", "proxy", 1000, 100, 10, 0, 0, 200, "0.01",
+                )?;
+            }
+            conn.execute(
+                "INSERT INTO usage_daily_rollups (
+                    date, app_type, provider_id, model, request_count, success_count,
+                    input_tokens, output_tokens, total_cost_usd
+                 ) VALUES ('2026-12-21', 'codex', 'p1', 'kimi-k3', 3, 3, 300, 30, '0.03')",
+                [],
+            )?;
+        }
+
+        let stats = db.get_model_stats(None, None, None, None, None)?;
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].model, "kimi-k3");
+        assert_eq!(stats[0].request_count, 5);
+        assert_eq!(stats[0].total_tokens, 550);
+        assert_eq!(stats[0].total_cost, "0.050000");
+        assert_eq!(stats[0].avg_cost_per_request, "0.010000");
+        for (app, expected_count) in [("codex", 4), ("claude", 1)] {
+            let scoped = db.get_model_stats(None, None, Some(app), None, Some("kimi-k3"))?;
+            assert_eq!(scoped.len(), 1);
+            assert_eq!(scoped[0].request_count, expected_count);
+        }
+        assert_eq!(
+            db.get_usage_summary(None, None, None, None, Some("kimi-k3"))?
+                .total_requests,
+            stats[0].request_count
+        );
         Ok(())
     }
 

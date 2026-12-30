@@ -24,11 +24,12 @@ use crate::services::session_usage::{
     metadata_modified_nanos, update_sync_state, update_sync_state_on_conn, SessionSyncResult,
 };
 use crate::services::usage_stats::{
-    find_model_pricing, has_suspected_codex_session_duplicate, should_skip_session_insert, DedupKey,
+    find_model_pricing, has_suspected_codex_session_duplicate, should_skip_session_insert,
+    DedupKey, CODEX_PROVIDER_SLUGS,
 };
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::BufRead;
 #[cfg(unix)]
@@ -506,6 +507,7 @@ struct CodexSyncPass {
     byte_offsets: HashMap<String, Option<i64>>,
     pricing: HashMap<String, Option<ModelPricing>>,
     route_models: HashMap<String, String>,
+    provider_tokens: HashSet<String>,
 }
 
 impl CodexSyncPass {
@@ -540,12 +542,31 @@ impl CodexSyncPass {
                     .push(path.clone());
             }
         }
+        let mut provider_tokens: HashSet<String> = CODEX_PROVIDER_SLUGS
+            .iter()
+            .map(|slug| (*slug).to_string())
+            .collect();
+        let mut provider_stmt =
+            conn.prepare("SELECT id, name FROM providers WHERE app_type = 'codex'")?;
+        let provider_rows = provider_stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in provider_rows {
+            let (id, name) = row?;
+            if !id.trim().is_empty() {
+                provider_tokens.insert(id.trim().to_ascii_lowercase());
+            }
+            if !name.trim().is_empty() {
+                provider_tokens.insert(name.trim().to_ascii_lowercase());
+            }
+        }
         Ok(Self {
             cursors,
             rollout_cursor_paths,
             byte_offsets,
             pricing: HashMap::new(),
             route_models,
+            provider_tokens,
         })
     }
 }
@@ -584,40 +605,69 @@ fn get_codex_sync_state(
     }
 }
 
-/// 归一化 Codex 模型名
-///
-/// 处理规则（按顺序）：
-/// 1. 转小写：`GLM-4.6` → `glm-4.6`
-/// 2. 剥离 provider 前缀：`openai/gpt-5.4` → `gpt-5.4`
-/// 3. 剥离 ISO 日期后缀：`gpt-5.4-2026-03-05` → `gpt-5.4`
-/// 4. 剥离紧凑日期后缀：`gpt-5.4-20260305` → `gpt-5.4`
-///
 /// 从会话原始模型串还原上游模型。
 ///
 /// 聚合 slug 顺序随版本变化（`provider/model` 与 `model/provider` 并存），
 /// 先双向查聚合路由表，未命中再回退 [`normalize_codex_model`]
 ///（保留 `openai/gpt-5.4` 等官方前缀剥离行为）。
-fn resolve_codex_session_model(raw: &str, routes: &HashMap<String, String>) -> String {
+fn resolve_codex_session_model(
+    raw: &str,
+    routes: &HashMap<String, String>,
+    provider_tokens: &HashSet<String>,
+) -> String {
     let lowered = raw.trim().to_ascii_lowercase();
     if let Some(model) = routes.get(&lowered) {
-        return normalize_codex_model(model);
+        return normalize_codex_session_model(model, provider_tokens);
     }
     if let Some(pos) = lowered.rfind('/') {
         let reversed = format!("{}/{}", &lowered[pos + 1..], &lowered[..pos]);
         if let Some(model) = routes.get(&reversed) {
-            return normalize_codex_model(model);
+            return normalize_codex_session_model(model, provider_tokens);
         }
     }
-    normalize_codex_model(raw)
+    normalize_codex_session_model(raw, provider_tokens)
 }
 
+/// 归一化 Codex 模型名
+///
+/// 处理规则（按顺序）：
+/// 1. 转小写：`GLM-4.6` → `glm-4.6`
+/// 2. 剥离 provider 前缀/后缀：`openai/gpt-5.4`、`kimi-k3/dashscope-chat` → `gpt-5.4` / `kimi-k3`
+/// 3. 剥离 ISO 日期后缀：`gpt-5.4-2026-03-05` → `gpt-5.4`
+/// 4. 剥离紧凑日期后缀：`gpt-5.4-20260305` → `gpt-5.4`
 fn normalize_codex_model(raw: &str) -> String {
+    let default_tokens: HashSet<String> = CODEX_PROVIDER_SLUGS
+        .iter()
+        .map(|slug| (*slug).to_string())
+        .collect();
+    normalize_codex_session_model(raw, &default_tokens)
+}
+
+fn normalize_codex_session_model(raw: &str, provider_tokens: &HashSet<String>) -> String {
     // Step 1: 小写
     let mut name = raw.to_lowercase();
 
-    // Step 2: 剥离 "provider/" 前缀（如 openai/, azure/）
-    if let Some(pos) = name.rfind('/') {
-        name = name[pos + 1..].to_string();
+    // Step 2: 剥离 provider 包装。聚合 slug 既有 `provider/model` 也有
+    // `model/provider`；早期统一取最后一段会把 `kimi-k3/dashscope-chat`
+    // 误截成 `dashscope-chat`，所以先判断哪一段是已知 provider。
+    for _ in 0..2 {
+        let Some((first, rest)) = name.split_once('/') else {
+            break;
+        };
+        let Some((before_last, last)) = name.rsplit_once('/') else {
+            break;
+        };
+        let next = if provider_tokens.contains(last) {
+            before_last.to_string()
+        } else if provider_tokens.contains(first) {
+            rest.to_string()
+        } else {
+            last.to_string()
+        };
+        if next.is_empty() || next == name {
+            break;
+        }
+        name = next;
     }
 
     // Step 3: 剥离 ISO 日期后缀 -YYYY-MM-DD（正好 11 字符）
@@ -826,6 +876,7 @@ fn parse_codex_file(
     file_path: &Path,
     root_thread_id: Option<String>,
     route_models: &HashMap<String, String>,
+    provider_tokens: &HashSet<String>,
 ) -> Result<ParsedCodexFile, AppError> {
     let file =
         fs::File::open(file_path).map_err(|e| AppError::Config(format!("无法打开文件: {e}")))?;
@@ -963,7 +1014,8 @@ fn parse_codex_file(
                         .or_else(|| payload.get("info").and_then(|info| info.get("model")))
                         .and_then(serde_json::Value::as_str)
                     {
-                        current_model = resolve_codex_session_model(model, route_models);
+                        current_model =
+                            resolve_codex_session_model(model, route_models, provider_tokens);
                     }
                 }
             }
@@ -987,7 +1039,8 @@ fn parse_codex_file(
                     .or_else(|| payload.get("model"))
                     .and_then(serde_json::Value::as_str)
                 {
-                    current_model = resolve_codex_session_model(model, route_models);
+                    current_model =
+                        resolve_codex_session_model(model, route_models, provider_tokens);
                 }
 
                 let snapshot_source = token_snapshot_source(payload);
@@ -1326,6 +1379,7 @@ fn sync_single_codex_file(
         file_path,
         thread_id_from_filename(file_path),
         &pass.route_models,
+        &pass.provider_tokens,
     )?;
     if !parsed.has_billable_tokens {
         update_codex_sync_state(db, &file_path_str, file_modified, &parsed)?;
@@ -1667,6 +1721,13 @@ mod tests {
     const CHILD_A_ID: &str = "00000000-0000-4000-8000-000000000002";
     const CHILD_B_ID: &str = "00000000-0000-4000-8000-000000000003";
 
+    fn provider_tokens() -> HashSet<String> {
+        CODEX_PROVIDER_SLUGS
+            .iter()
+            .map(|slug| (*slug).to_string())
+            .collect()
+    }
+
     fn write_jsonl(path: &Path, values: &[serde_json::Value]) {
         let contents = values
             .iter()
@@ -2004,7 +2065,12 @@ mod tests {
             ],
         );
 
-        let parsed = parse_codex_file(&file, thread_id_from_filename(&file), &HashMap::new())?;
+        let parsed = parse_codex_file(
+            &file,
+            thread_id_from_filename(&file),
+            &HashMap::new(),
+            &provider_tokens(),
+        )?;
 
         // 恢复会话没有显式 parent，不应因 ID 不一致被拒
         assert!(
@@ -2070,7 +2136,12 @@ mod tests {
             ],
         );
 
-        let parsed = parse_codex_file(&file, thread_id_from_filename(&file), &HashMap::new())?;
+        let parsed = parse_codex_file(
+            &file,
+            thread_id_from_filename(&file),
+            &HashMap::new(),
+            &provider_tokens(),
+        )?;
         assert!(matches!(parsed.parent, ParentResolution::Deferred(_)));
         Ok(())
     }
@@ -2190,7 +2261,12 @@ mod tests {
             ],
         );
 
-        let parsed = parse_codex_file(&file, Some(PARENT_ID.to_string()), &HashMap::new())?;
+        let parsed = parse_codex_file(
+            &file,
+            Some(PARENT_ID.to_string()),
+            &HashMap::new(),
+            &provider_tokens(),
+        )?;
         let deltas = parsed
             .token_events
             .iter()
@@ -2239,7 +2315,12 @@ mod tests {
             ],
         );
 
-        let parsed = parse_codex_file(&file, Some(PARENT_ID.to_string()), &HashMap::new())?;
+        let parsed = parse_codex_file(
+            &file,
+            Some(PARENT_ID.to_string()),
+            &HashMap::new(),
+            &provider_tokens(),
+        )?;
         let deltas = parsed
             .token_events
             .iter()
@@ -2284,7 +2365,12 @@ mod tests {
             ],
         );
 
-        let parsed = parse_codex_file(&file, Some(PARENT_ID.to_string()), &HashMap::new())?;
+        let parsed = parse_codex_file(
+            &file,
+            Some(PARENT_ID.to_string()),
+            &HashMap::new(),
+            &provider_tokens(),
+        )?;
         let deltas = parsed
             .token_events
             .iter()
@@ -2320,7 +2406,12 @@ mod tests {
             ],
         );
 
-        let parsed = parse_codex_file(&file, Some(PARENT_ID.to_string()), &HashMap::new())?;
+        let parsed = parse_codex_file(
+            &file,
+            Some(PARENT_ID.to_string()),
+            &HashMap::new(),
+            &provider_tokens(),
+        )?;
         let deltas = parsed
             .token_events
             .iter()
@@ -2358,7 +2449,12 @@ mod tests {
             ],
         );
 
-        let parsed = parse_codex_file(&file, Some(PARENT_ID.to_string()), &HashMap::new())?;
+        let parsed = parse_codex_file(
+            &file,
+            Some(PARENT_ID.to_string()),
+            &HashMap::new(),
+            &provider_tokens(),
+        )?;
         let deltas = parsed
             .token_events
             .iter()
@@ -2400,7 +2496,12 @@ mod tests {
             ],
         );
 
-        let parsed = parse_codex_file(&file, Some(PARENT_ID.to_string()), &HashMap::new())?;
+        let parsed = parse_codex_file(
+            &file,
+            Some(PARENT_ID.to_string()),
+            &HashMap::new(),
+            &provider_tokens(),
+        )?;
         let deltas = parsed
             .token_events
             .iter()
@@ -2441,7 +2542,12 @@ mod tests {
             ],
         );
 
-        let parsed = parse_codex_file(&file, Some(PARENT_ID.to_string()), &HashMap::new())?;
+        let parsed = parse_codex_file(
+            &file,
+            Some(PARENT_ID.to_string()),
+            &HashMap::new(),
+            &provider_tokens(),
+        )?;
         let deltas = parsed
             .token_events
             .iter()
@@ -2482,7 +2588,12 @@ mod tests {
             ],
         );
 
-        let parsed = parse_codex_file(&file, Some(PARENT_ID.to_string()), &HashMap::new())?;
+        let parsed = parse_codex_file(
+            &file,
+            Some(PARENT_ID.to_string()),
+            &HashMap::new(),
+            &provider_tokens(),
+        )?;
         let deltas = parsed
             .token_events
             .iter()
@@ -2530,7 +2641,12 @@ mod tests {
             ],
         );
 
-        let parsed = parse_codex_file(&file, Some(PARENT_ID.to_string()), &HashMap::new())?;
+        let parsed = parse_codex_file(
+            &file,
+            Some(PARENT_ID.to_string()),
+            &HashMap::new(),
+            &provider_tokens(),
+        )?;
         let deltas = parsed
             .token_events
             .iter()
@@ -2557,7 +2673,12 @@ mod tests {
             ],
         );
 
-        let parsed = parse_codex_file(&file, Some(PARENT_ID.to_string()), &HashMap::new())?;
+        let parsed = parse_codex_file(
+            &file,
+            Some(PARENT_ID.to_string()),
+            &HashMap::new(),
+            &provider_tokens(),
+        )?;
         let deltas = parsed
             .token_events
             .iter()
@@ -3423,23 +3544,73 @@ mod tests {
             "qwen3.8-max/dashscope".to_string(),
             "qwen3.8-max".to_string(),
         );
+        let provider_tokens: HashSet<String> = CODEX_PROVIDER_SLUGS
+            .iter()
+            .map(|slug| (*slug).to_string())
+            .collect();
 
         // 新序 slug 直接命中
         assert_eq!(
-            resolve_codex_session_model("qwen3.8-max/dashscope", &routes),
+            resolve_codex_session_model("qwen3.8-max/dashscope", &routes, &provider_tokens),
             "qwen3.8-max"
         );
         // 旧序 slug 反向命中
         assert_eq!(
-            resolve_codex_session_model("dashscope/qwen3.8-max", &routes),
+            resolve_codex_session_model("dashscope/qwen3.8-max", &routes, &provider_tokens),
             "qwen3.8-max"
         );
         // 未命中回退 normalize，保留官方前缀剥离
         assert_eq!(
-            resolve_codex_session_model("openai/gpt-5.4", &routes),
+            resolve_codex_session_model("openai/gpt-5.4", &routes, &provider_tokens),
             "gpt-5.4"
         );
-        assert_eq!(resolve_codex_session_model("glm-5.2", &routes), "glm-5.2");
+        assert_eq!(
+            resolve_codex_session_model("glm-5.2", &routes, &provider_tokens),
+            "glm-5.2"
+        );
+    }
+
+    #[test]
+    fn test_resolve_codex_session_model_keeps_model_when_provider_is_suffix() {
+        let routes = HashMap::new();
+        let provider_tokens: HashSet<String> = CODEX_PROVIDER_SLUGS
+            .iter()
+            .map(|slug| (*slug).to_string())
+            .collect();
+
+        // 早期 `normalize_codex_model` 取最后一段，会把 provider 后缀误当模型名。
+        assert_eq!(
+            resolve_codex_session_model("kimi-k3/dashscope-chat", &routes, &provider_tokens),
+            "kimi-k3"
+        );
+        assert_eq!(
+            resolve_codex_session_model("qwen4-max/dashscope-chat", &routes, &provider_tokens),
+            "qwen4-max"
+        );
+        assert_eq!(
+            resolve_codex_session_model("token-free/gpt-5.5", &routes, &provider_tokens),
+            "gpt-5.5"
+        );
+        assert_eq!(
+            resolve_codex_session_model("gpt-6.1-sol/token-free", &routes, &provider_tokens),
+            "gpt-6.1-sol"
+        );
+        assert_eq!(
+            resolve_codex_session_model(
+                "qoder/mode-63750b27bd9d40f29900ce69396e0669/Qoder",
+                &routes,
+                &provider_tokens
+            ),
+            "mode-63750b27bd9d40f29900ce69396e0669"
+        );
+        assert_eq!(
+            resolve_codex_session_model("GLM-5.3-Flash/Qoder", &routes, &provider_tokens),
+            "glm-5.3-flash"
+        );
+        assert_eq!(
+            resolve_codex_session_model("retired-provider/old-model", &routes, &provider_tokens),
+            "old-model"
+        );
     }
 
     #[test]

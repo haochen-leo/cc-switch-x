@@ -273,6 +273,8 @@ export type CodexApiFormat = "openai_responses" | "openai_chat" | "anthropic";
 
 export interface CodexCatalogModel {
   model: string;
+  // Previous request IDs accepted without adding duplicate menu entries.
+  aliases?: string[];
   displayName?: string;
   contextWindow?: string | number;
   // Hidden provider capability metadata for the generated model catalog.

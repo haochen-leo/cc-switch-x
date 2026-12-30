@@ -58,6 +58,11 @@ export function RequestDetailPanel({
   const isCacheInclusive = request.inputTokens !== freshInput;
   const unpriced = isUnpricedUsage(request);
   const outputTps = formatOutputTokensPerSecond(request);
+  const modelLabel = request.modelDisplayName || request.model;
+  const requestModelLabel =
+    request.requestModelDisplayName || request.requestModel;
+  const showRequestModel =
+    Boolean(request.requestModel) && requestModelLabel !== modelLabel;
 
   return (
     <Dialog open onOpenChange={onClose}>
@@ -112,26 +117,34 @@ export function RequestDetailPanel({
                 <dt className="text-muted-foreground">
                   {t("usage.model", "模型")}
                 </dt>
-                <dd className="font-mono">{request.model}</dd>
-                {request.requestModel &&
-                  request.requestModel !== request.model && (
-                    <>
-                      <dt className="mt-1 text-muted-foreground">
-                        {t("usage.requestModel", "请求模型")}
-                      </dt>
-                      <dd className="font-mono text-xs">
-                        {request.requestModel}
-                      </dd>
-                    </>
-                  )}
+                <dd className="font-mono" title={request.model}>
+                  {modelLabel}
+                </dd>
+                {showRequestModel && (
+                  <>
+                    <dt className="mt-1 text-muted-foreground">
+                      {t("usage.requestModel", "请求模型")}
+                    </dt>
+                    <dd
+                      className="font-mono text-xs"
+                      title={request.requestModel}
+                    >
+                      {requestModelLabel}
+                    </dd>
+                  </>
+                )}
                 {request.pricingModel &&
                   request.pricingModel !== request.model && (
                     <>
                       <dt className="mt-1 text-muted-foreground">
                         {t("usage.pricingModel", "计价模型")}
                       </dt>
-                      <dd className="font-mono text-xs">
-                        {request.pricingModel}
+                      <dd
+                        className="font-mono text-xs"
+                        title={request.pricingModel}
+                      >
+                        {request.pricingModelDisplayName ||
+                          request.pricingModel}
                       </dd>
                     </>
                   )}

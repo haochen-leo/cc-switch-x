@@ -845,6 +845,7 @@ pub(crate) async fn build_codex_aggregate_excluding(
             warnings.push(warning);
         }
         let mut accepted = 0usize;
+        let mut legacy_routes = Vec::new();
         for entry in loaded_provider.models {
             let Some((model, mut entry)) =
                 normalize_catalog_entry(entry, loaded_provider.default_context_window)
@@ -855,6 +856,18 @@ pub(crate) async fn build_codex_aggregate_excluding(
                 continue;
             }
             inherit_official_tool_mode(&mut entry, &model, &official_tool_modes);
+            // 改名后仍接受旧会话的请求 ID，别名只进入路由，不重复出现在菜单。
+            if let Some(aliases) = entry.get("aliases").and_then(Value::as_array) {
+                for alias in aliases.iter().filter_map(Value::as_str) {
+                    let alias = alias.trim();
+                    if !alias.is_empty() && alias != model {
+                        let (slug, _) =
+                            namespace_catalog_entry(&loaded_provider.provider, alias, json!({}));
+                        legacy_routes
+                            .push((slug, aggregate_route(&loaded_provider.provider.id, alias)));
+                    }
+                }
+            }
             let (catalog_model, entry) =
                 namespace_catalog_entry(&loaded_provider.provider, &model, entry);
             if let Some(existing) = routes.get(&catalog_model) {
@@ -876,6 +889,12 @@ pub(crate) async fn build_codex_aggregate_excluding(
         }
         if accepted > 0 {
             source_provider_ids.insert(loaded_provider.provider.id);
+        }
+        for (slug, route) in legacy_routes {
+            if routes.get(&slug).is_some_and(|existing| existing != &route) {
+                return Err(format!("Codex 历史模型标识 {slug} 与现有路由冲突"));
+            }
+            routes.insert(slug, route);
         }
     }
 
@@ -2360,7 +2379,7 @@ mod tests {
                 "auth": { "OPENAI_API_KEY": "a" },
                 "config": "",
                 "modelCatalog": {
-                    "models": [{ "model": "model-a", "displayName": "Model A" }]
+                    "models": [{ "model": "model-a", "displayName": "Model A", "aliases": ["old-model-a"] }]
                 }
             }),
             None,
@@ -2403,6 +2422,14 @@ mod tests {
         assert_eq!(build.source_provider_count, 1);
         assert_eq!(models.len(), 1);
         assert_eq!(models[0]["model"], "model-a/Provider A");
+        assert_eq!(
+            build.provider.settings_config["codexAggregateRoutes"]["old-model-a/Provider A"]
+                ["model"],
+            "old-model-a"
+        );
+        assert!(!models
+            .iter()
+            .any(|entry| entry["model"] == "old-model-a/Provider A"));
         assert_eq!(
             build.provider.settings_config["codexAggregateRoutes"]["model-a/Provider A"]
                 ["providerId"],
