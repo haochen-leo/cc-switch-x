@@ -11,7 +11,7 @@
 
 English · [简体中文](README_ZH.md) · [日本語](README_JA.md) · [Deutsch](README_DE.md)
 
-**[Download Beta](https://github.com/haochen-leo/cc-switch-x/releases) · [Installation](#installation) · [Quick start](#quick-start) · [Release notes](docs/release-notes/v0.1.0-beta.14-en.md) · [User manual](docs/user-manual/en/README.md)**
+**[Download Beta](https://github.com/haochen-leo/cc-switch-x/releases) · [Installation](#installation) · [Quick start](#quick-start) · [Release notes](docs/release-notes/v0.1.0-beta.15-en.md) · [User manual](docs/user-manual/en/README.md)**
 
 </div>
 

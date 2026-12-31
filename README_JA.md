@@ -11,7 +11,7 @@
 
 [English](README.md) · [简体中文](README_ZH.md) · 日本語 · [Deutsch](README_DE.md)
 
-**[ベータ版をダウンロード](https://github.com/haochen-leo/cc-switch-x/releases) · [インストール](#インストール) · [クイックスタート](#クイックスタート) · [リリースノート](docs/release-notes/v0.1.0-beta.14-en.md) · [マニュアル](docs/user-manual/ja/README.md)**
+**[ベータ版をダウンロード](https://github.com/haochen-leo/cc-switch-x/releases) · [インストール](#インストール) · [クイックスタート](#クイックスタート) · [リリースノート](docs/release-notes/v0.1.0-beta.15-en.md) · [マニュアル](docs/user-manual/ja/README.md)**
 
 </div>
 

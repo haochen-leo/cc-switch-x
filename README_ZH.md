@@ -11,7 +11,7 @@
 
 [English](README.md) · 简体中文 · [日本語](README_JA.md) · [Deutsch](README_DE.md)
 
-**[下载 Beta](https://github.com/haochen-leo/cc-switch-x/releases) · [安装与更新](#安装与更新) · [快速开始](#快速开始) · [本版说明](docs/release-notes/v0.1.0-beta.14-zh.md) · [用户手册](docs/user-manual/zh/README.md)**
+**[下载 Beta](https://github.com/haochen-leo/cc-switch-x/releases) · [安装与更新](#安装与更新) · [快速开始](#快速开始) · [本版说明](docs/release-notes/v0.1.0-beta.15-zh.md) · [用户手册](docs/user-manual/zh/README.md)**
 
 </div>
 
