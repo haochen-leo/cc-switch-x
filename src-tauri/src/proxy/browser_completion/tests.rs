@@ -913,8 +913,8 @@ async fn browser_completion_native_terminal_snapshot_has_complete_lifecycles() {
 #[serial_test::serial]
 async fn browser_completion_preserves_physical_and_final_payload_logs() {
     let home = crate::test_support::TempUserHome::new();
-    // payload 日志通过 dirs::home_dir() 定位，仅改 CC_SWITCH_TEST_HOME 不足以隔离。
-    // 必须在开启正文采集前验证真实日志落点，禁止触及日常日志及其轮转归档。
+    // 日志模块在单测编译时复用统一测试主目录，避免 Windows 系统目录绕过环境覆盖。
+    // 开启正文采集前仍检查实际落点，防止后续改动触及日常日志及其轮转归档。
     assert!(crate::panic_hook::get_log_dir().starts_with(home.path()));
     for wire in [Wire::Chat, Wire::Anthropic, Wire::Native] {
         for stream in [false, true] {

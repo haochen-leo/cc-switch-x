@@ -21,8 +21,18 @@ pub fn init_app_config_dir(dir: PathBuf) {
     let _ = APP_CONFIG_DIR.set(dir);
 }
 
-/// 获取默认应用配置目录（不会 panic）
+/// 获取尚未初始化时的默认日志配置目录，不依赖设置缓存，避免崩溃处理中递归读配置。
+///
+/// 单元测试复用统一测试主目录及其进程级临时回退；Windows 的 Known Folder API
+/// 不识别 HOME/USERPROFILE，不能仅靠覆盖这些变量来隔离正文采集和日志轮转。
+/// 此隔离仅在测试编译时生效，发布构建仍使用系统主目录，已初始化目录的优先级不变。
 fn default_app_config_dir() -> PathBuf {
+    #[cfg(test)]
+    {
+        return crate::config::get_home_dir().join(".cc-switch-x");
+    }
+
+    #[cfg(not(test))]
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".cc-switch-x")
