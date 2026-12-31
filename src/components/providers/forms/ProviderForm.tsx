@@ -2789,7 +2789,9 @@ function ProviderFormFull({
               // Loading Chat fills editor defaults even without stored meta.
               // Explain the actual card until the user edits its reasoning.
               chatReasoningForInfo={
-                isEditMode && selectedPresetId === null && !isCodexReasoningEdited
+                isEditMode &&
+                selectedPresetId === null &&
+                !isCodexReasoningEdited
                   ? (initialData?.meta?.codexChatReasoning ?? null)
                   : codexChatReasoning
               }

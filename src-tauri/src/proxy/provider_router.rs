@@ -144,6 +144,7 @@ impl ProviderRouter {
     /// - Codex 聚合入口：按统一模型目录中的精确 model 路由到真实 Provider
     /// - 其它非 Claude：等同 `select_providers`，不做模型映射
     /// - Claude 无路由配置：回退默认链路
+    ///
     /// 辅助官方协议复用当前官方卡；聚合/第三方投影的原生登录归内置官方卡管理。
     pub(crate) fn codex_auxiliary_official_provider(&self) -> Result<Option<Provider>, AppError> {
         if let Some(id) = self.resolve_current_provider_id("codex") {
